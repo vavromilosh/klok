@@ -168,3 +168,7 @@ test/                 tests
 
 - Built with [discord.js](https://discord.js.org) and [@napi-rs/canvas](https://github.com/Brooooooklyn/canvas).
 - Font: [DejaVu Sans](https://dejavu-fonts.github.io/) (see [`assets/DejaVu-LICENSE.txt`](assets/DejaVu-LICENSE.txt)).
+
+## License
+
+[MIT](LICENSE) © 2026 Miloš Vavro
