@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   message_id  TEXT,
   started_at  INTEGER NOT NULL,
   ended_at    INTEGER,
-  status      TEXT    NOT NULL CHECK (status IN ('active', 'paused', 'done'))
+  status      TEXT    NOT NULL CHECK (status IN ('active', 'paused', 'done')),
+  reminded_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_one_open_per_user ON sessions (user_id) WHERE status <> 'done';
 CREATE INDEX IF NOT EXISTS sessions_user_started ON sessions (user_id, started_at);
@@ -34,7 +35,27 @@ export const ERR = Object.freeze({
   NOT_IN: 'not_in',
   ALREADY_PAUSED: 'already_paused',
   NOT_PAUSED: 'not_paused',
+  // retroactive clock in / out
+  IN_FUTURE: 'in_future',
+  TOO_OLD: 'too_old',
+  OVERLAP: 'overlap',
+  BEFORE_SEGMENT: 'before_segment',
+  // /klok edit
+  HAS_OPEN: 'has_open',
+  NO_FINISHED: 'no_finished',
+  STALE: 'stale',
+  START_TOO_LATE: 'start_too_late',
+  END_TOO_EARLY: 'end_too_early',
 });
+
+/** How far back `/klok in at:` may start a shift. */
+export const MAX_BACKDATE_MS = 24 * 60 * 60 * 1000;
+
+/** Add columns that newer versions need to databases created by older versions. */
+function migrate(db) {
+  const cols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+  if (!cols.has('reminded_at')) db.exec('ALTER TABLE sessions ADD COLUMN reminded_at INTEGER');
+}
 
 function rowToSession(r) {
   if (!r) return null;
@@ -47,6 +68,7 @@ function rowToSession(r) {
     startedAt: Number(r.started_at),
     endedAt: r.ended_at === null ? null : Number(r.ended_at),
     status: r.status,
+    remindedAt: r.reminded_at == null ? null : Number(r.reminded_at),
   };
 }
 
@@ -66,6 +88,7 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrate(db);
 
   const q = {
     openByUser: db.prepare(`SELECT * FROM sessions WHERE user_id = ? AND status <> 'done'`),
@@ -74,6 +97,11 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
     insertSession: db.prepare(
       `INSERT INTO sessions (user_id, guild_id, channel_id, started_at, status) VALUES (?, ?, ?, ?, 'active')`,
     ),
+    lastFinished: db.prepare(`SELECT * FROM sessions WHERE user_id = ? AND status = 'done' ORDER BY ended_at DESC, id DESC LIMIT 1`),
+    latestEndExcept: db.prepare(`SELECT MAX(ended_at) AS e FROM sessions WHERE user_id = ? AND status = 'done' AND id <> ?`),
+    setSegmentStart: db.prepare(`UPDATE segments SET start_at = ? WHERE id = ?`),
+    setTimes: db.prepare(`UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?`),
+    markReminded: db.prepare(`UPDATE sessions SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL AND status <> 'done'`),
     setStatus: db.prepare(`UPDATE sessions SET status = ? WHERE id = ?`),
     endSession: db.prepare(`UPDATE sessions SET status = 'done', ended_at = ? WHERE id = ?`),
     setMessage: db.prepare(`UPDATE sessions SET channel_id = ?, message_id = ? WHERE id = ?`),
@@ -137,14 +165,28 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
       return q.segments.all(sessionId).map(rowToSegment);
     },
 
-    /** @returns {{ ok: true, session } | { ok: false, error: string, session? }} */
-    clockIn(userId, { guildId = null, channelId = null } = {}, now) {
+    /**
+     * Start a shift at `now`, or retroactively at `at` (<= now, at most MAX_BACKDATE_MS ago,
+     * not before the end of the user's previous shift).
+     * @returns {{ ok: true, session } | { ok: false, error: string, session?, limit? }}
+     */
+    clockIn(userId, { guildId = null, channelId = null, at = null } = {}, now) {
       return tx(() => {
         const existing = rowToSession(q.openByUser.get(userId));
         if (existing) return { ok: false, error: ERR.ALREADY_IN, session: existing };
-        const { lastInsertRowid } = q.insertSession.run(userId, guildId, channelId, now);
+        let start = now;
+        if (at !== null && at !== undefined) {
+          if (at > now) return { ok: false, error: ERR.IN_FUTURE };
+          if (now - at > MAX_BACKDATE_MS) return { ok: false, error: ERR.TOO_OLD, limit: now - MAX_BACKDATE_MS };
+          const prevEnd = q.latestEndExcept.get(userId, -1)?.e;
+          if (prevEnd !== null && prevEnd !== undefined && at < Number(prevEnd)) {
+            return { ok: false, error: ERR.OVERLAP, limit: Number(prevEnd) };
+          }
+          start = at;
+        }
+        const { lastInsertRowid } = q.insertSession.run(userId, guildId, channelId, start);
         const id = Number(lastInsertRowid);
-        q.insertSegment.run(id, 'work', now);
+        q.insertSegment.run(id, 'work', start);
         return { ok: true, session: rowToSession(q.byId.get(id)) };
       });
     },
@@ -173,16 +215,86 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
       });
     },
 
-    /** Clock out; a running pause is closed first. */
-    clockOut(userId, now) {
+    /**
+     * Clock out at `now`, or retroactively at `opts.at` (<= now and strictly after the start of the
+     * last segment). A running pause is closed at the same time.
+     */
+    clockOut(userId, now, { at: requested = null } = {}) {
       return tx(() => {
         const s = rowToSession(q.openByUser.get(userId));
         if (!s) return { ok: false, error: ERR.NOT_IN };
-        const at = Math.max(clampNow(s.id, now), s.startedAt);
+        let at;
+        if (requested !== null && requested !== undefined) {
+          const last = q.lastSegment.get(s.id);
+          const lastStart = last ? Number(last.start_at) : s.startedAt;
+          if (requested > now) return { ok: false, error: ERR.IN_FUTURE, session: s };
+          if (requested <= lastStart) {
+            return { ok: false, error: ERR.BEFORE_SEGMENT, session: s, limit: lastStart, kind: last?.kind ?? 'work', isFirst: lastStart === s.startedAt };
+          }
+          at = requested;
+        } else {
+          at = Math.max(clampNow(s.id, now), s.startedAt);
+        }
         closeOpenSegment(s.id, at);
         q.endSession.run(at, s.id);
         return { ok: true, session: rowToSession(q.byId.get(s.id)), segments: q.segments.all(s.id).map(rowToSegment) };
       });
+    },
+
+    /** The user's most recently finished shift (or null). */
+    getLastFinishedSession(userId) {
+      return rowToSession(q.lastFinished.get(userId));
+    },
+
+    /**
+     * Move the start and/or end of the user's most recent finished shift. Only the first segment's
+     * start and the last segment's end change; pauses inside stay. Validated and atomic.
+     * @param {{ sessionId: number, start?: number | null, end?: number | null }} change
+     *   sessionId: the shift the caller resolved the times against (guards against races)
+     */
+    editLastShift(userId, { sessionId, start = null, end = null }, now) {
+      return tx(() => {
+        if (q.openByUser.get(userId)) return { ok: false, error: ERR.HAS_OPEN };
+        const s = rowToSession(q.lastFinished.get(userId));
+        if (!s) return { ok: false, error: ERR.NO_FINISHED };
+        if (sessionId !== undefined && s.id !== sessionId) return { ok: false, error: ERR.STALE };
+        const segs = q.segments.all(s.id);
+        if (!segs.length) return { ok: false, error: ERR.NO_FINISHED };
+        const first = segs[0];
+        const last = segs.at(-1);
+        const newStart = start ?? Number(first.start_at);
+        const newEnd = end ?? Number(last.end_at ?? s.endedAt);
+        const firstEnd = segs.length === 1 ? newEnd : Number(first.end_at);
+        const lastStart = segs.length === 1 ? newStart : Number(last.start_at);
+        if (start !== null) {
+          if (newStart >= firstEnd) return { ok: false, error: ERR.START_TOO_LATE, limit: firstEnd, session: s };
+          const prevEnd = q.latestEndExcept.get(userId, s.id)?.e;
+          if (prevEnd !== null && prevEnd !== undefined && newStart < Number(prevEnd)) {
+            return { ok: false, error: ERR.OVERLAP, limit: Number(prevEnd), session: s };
+          }
+        }
+        if (end !== null) {
+          if (newEnd > now) return { ok: false, error: ERR.IN_FUTURE, session: s };
+          if (newEnd <= lastStart) return { ok: false, error: ERR.END_TOO_EARLY, limit: lastStart, session: s };
+        }
+        q.setSegmentStart.run(newStart, first.id);
+        q.closeSegment.run(newEnd, last.id);
+        q.setTimes.run(newStart, newEnd, s.id);
+        const segments = q.segments.all(s.id).map(rowToSegment);
+        // Defensive: never commit an inconsistent shift.
+        for (const seg of segments) {
+          if (seg.end === null || seg.end <= seg.start) throw new Error(`editLastShift produced an invalid segment in session #${s.id}`);
+        }
+        return { ok: true, session: rowToSession(q.byId.get(s.id)), segments, previous: s };
+      });
+    },
+
+    /**
+     * Record that the long-shift reminder was sent. Returns true only for the first caller,
+     * so a reminder is never sent twice (even across restarts).
+     */
+    markReminded(sessionId, at) {
+      return Number(q.markReminded.run(at, sessionId).changes) > 0;
     },
 
     setMessage(sessionId, channelId, messageId) {

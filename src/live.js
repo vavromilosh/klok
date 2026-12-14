@@ -1,7 +1,21 @@
 // Keeps the public "live" message of every open session up to date.
 // One interval for all sessions; edits go through the channel (bot token),
 // not the interaction token, which expires after 15 minutes.
-import { buildLivePayload } from './format.js';
+import { buildLivePayload, buildReminderText, isLongShift } from './format.js';
+import { HOUR } from './session.js';
+
+export const DEFAULT_REMIND_AFTER_HOURS = 10;
+
+/**
+ * REMIND_AFTER_HOURS → milliseconds. Empty/undefined → default (10 h); "0" → 0 (disabled).
+ * Decimals are allowed ("1.5"). Returns null for anything invalid (negative, not a number).
+ */
+export function parseRemindAfterHours(value) {
+  const s = String(value ?? '').trim();
+  if (s === '') return DEFAULT_REMIND_AFTER_HOURS * HOUR;
+  if (!/^\d+(\.\d+)?$/.test(s)) return null;
+  return Math.round(Number(s) * HOUR);
+}
 
 // Discord API error codes after which retrying makes no sense.
 const PERMANENT_ERROR_CODES = new Set([
@@ -18,15 +32,24 @@ export function isPermanentEditError(err) {
 
 /**
  * @param {{
- *   client: { channels: { fetch(id: string): Promise<any> } },
+ *   client: { channels: { fetch(id: string): Promise<any> }, users?: { fetch(id: string): Promise<any> } },
  *   store: ReturnType<import('./store.js').openStore>,
  *   timeZone: string,
  *   intervalMs?: number,
+ *   remindAfterMs?: number, // DM the owner once a shift is open this long; 0 = off
  *   now?: () => number,
  *   logger?: Pick<Console, 'log' | 'warn' | 'error'>,
  * }} deps
  */
-export function createLiveUpdater({ client, store, timeZone, intervalMs = 60_000, now = Date.now, logger = console }) {
+export function createLiveUpdater({
+  client,
+  store,
+  timeZone,
+  intervalMs = 60_000,
+  remindAfterMs = 0,
+  now = Date.now,
+  logger = console,
+}) {
   let timer = null;
   let ticking = false;
   /** Per-session promise chains so edits of one message never overtake each other. */
@@ -46,7 +69,7 @@ export function createLiveUpdater({ client, store, timeZone, intervalMs = 60_000
         await channel.messages.delete(session.messageId);
         store.clearMessage(sessionId);
       } else {
-        await channel.messages.edit(session.messageId, buildLivePayload(session, segments, now(), timeZone));
+        await channel.messages.edit(session.messageId, buildLivePayload(session, segments, now(), timeZone, { remindAfterMs }));
       }
       return true;
     } catch (err) {
@@ -83,7 +106,35 @@ export function createLiveUpdater({ client, store, timeZone, intervalMs = 60_000
     return next;
   }
 
-  /** Update every open session that has a live message. Never rejects. */
+  /**
+   * Send the one-time "still working?" DM if the shift has been open too long. Never rejects.
+   * The reminder is marked as sent *before* sending, so it goes out at most once – also when
+   * the DM fails (DMs closed) or the bot restarts.
+   */
+  async function remindIfDue(session) {
+    try {
+      const t = now();
+      if (session.remindedAt !== null && session.remindedAt !== undefined) return false;
+      if (!isLongShift(session, t, remindAfterMs)) return false;
+      if (!store.markReminded(session.id, t)) return false; // someone else already did
+      try {
+        const user = await client.users.fetch(session.userId);
+        await user.send({ content: buildReminderText(session, t, timeZone), allowedMentions: { parse: [] } });
+        logger.log(`[remind] Sent the long-shift reminder for session #${session.id}.`);
+        return true;
+      } catch (err) {
+        logger.warn(
+          `[remind] Could not DM user ${session.userId} about session #${session.id} (${err?.code ?? err?.message ?? err}); not retrying.`,
+        );
+        return false;
+      }
+    } catch (err) {
+      logger.error(`[remind] Unexpected error for session #${session.id}:`, err);
+      return false;
+    }
+  }
+
+  /** Send due reminders and update every open session that has a live message. Never rejects. */
   async function tick() {
     if (ticking) return; // previous round still running (slow API) – skip
     ticking = true;
@@ -96,6 +147,7 @@ export function createLiveUpdater({ client, store, timeZone, intervalMs = 60_000
         return;
       }
       for (const s of open) {
+        if (remindAfterMs > 0) await remindIfDue(s);
         if (s.channelId && s.messageId) await update(s.id);
       }
     } finally {
@@ -106,6 +158,7 @@ export function createLiveUpdater({ client, store, timeZone, intervalMs = 60_000
   return {
     update,
     tick,
+    remindIfDue,
     /** Start the interval and immediately refresh open sessions (resume after restart). */
     start() {
       if (timer) return;

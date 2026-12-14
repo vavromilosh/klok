@@ -1,6 +1,6 @@
 // English text formatting and embed builders.
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
-import { MINUTE, computeTotals, dayKey } from './session.js';
+import { HOUR, MINUTE, computeTotals, dayKey } from './session.js';
 
 export const DEFAULT_TZ = 'Europe/Bratislava';
 export const COLORS = {
@@ -77,6 +77,29 @@ export function formatRange(start, end, timeZone = DEFAULT_TZ) {
   return `${formatTime(start, timeZone)} – ${endText}`;
 }
 
+/** "08:00" when `ms` is on the same local day as `ref`, otherwise "Sun 13 Dec 08:00". */
+export function formatWhen(ms, ref, timeZone = DEFAULT_TZ) {
+  if (dayKey(ms, timeZone) === dayKey(ref, timeZone)) return formatTime(ms, timeZone);
+  return `${formatShortDay(ms, timeZone)} ${formatTime(ms, timeZone)}`;
+}
+
+/** True once an open shift has been running for at least `remindAfterMs` (0 = never). */
+export function isLongShift(session, now, remindAfterMs) {
+  return remindAfterMs > 0 && session.status !== 'done' && now - session.startedAt >= remindAfterMs;
+}
+
+/** Rounded down to whole hours ("10 h") from one hour up, so the reminder doesn't read "10 h 1 min". */
+const roughDuration = (ms) => (ms >= HOUR ? `${Math.floor(ms / HOUR)} h` : formatDuration(ms));
+
+/** Direct message sent once when a shift has been open for longer than REMIND_AFTER_HOURS. */
+export function buildReminderText(session, now, timeZone = DEFAULT_TZ) {
+  const where = session.channelId ? ` in <#${session.channelId}>` : '';
+  return (
+    `⏰ You've been clocked in for ${roughDuration(now - session.startedAt)} (since ${formatWhen(session.startedAt, now, timeZone)}). ` +
+    `Still working? If you forgot to clock out, use \`/klok out at:HH:MM\`${where}.`
+  );
+}
+
 const LIVE_FOOTER = 'Updates every minute · or use /klok pause · /klok unpause · /klok out';
 
 /** Custom-id helpers for the live message buttons: "klok:<action>:<sessionId>". */
@@ -123,16 +146,21 @@ export function buildOutConfirm(session, segments, now) {
  * @param {{ userId: string, status: 'active'|'paused'|'done', startedAt: number, endedAt: number|null }} session
  * @param {import('./session.js').Segment[]} segments
  */
-export function buildLiveEmbed(session, segments, now, timeZone = DEFAULT_TZ) {
+export function buildLiveEmbed(session, segments, now, timeZone = DEFAULT_TZ, { remindAfterMs = 0 } = {}) {
   if (session.status === 'done') return buildFinalLiveEmbed(session, segments, timeZone);
   const t = computeTotals(segments, now);
   const paused = session.status === 'paused';
+  let description = `<@${session.userId}>\n## ⏱️ ${formatDuration(t.workMs)}`;
+  if (isLongShift(session, now, remindAfterMs)) {
+    description +=
+      `\n⚠️ Clocked in for over ${formatDuration(remindAfterMs)}. Forgot to clock out? Use \`/klok out at:HH:MM\`.`;
+  }
   const embed = new EmbedBuilder()
     .setColor(paused ? COLORS.pause : COLORS.work)
     .setTitle(paused ? '⏸️ On pause' : '🟢 Working')
-    .setDescription(`<@${session.userId}>\n## ⏱️ ${formatDuration(t.workMs)}`)
+    .setDescription(description)
     .addFields(
-      { name: 'Started', value: formatTime(session.startedAt, timeZone), inline: true },
+      { name: 'Started', value: formatWhen(session.startedAt, now, timeZone), inline: true },
       { name: 'Pause', value: t.pauseCount ? `${formatDuration(t.pauseMs)} (${pausesWord(t.pauseCount)})` : '0 min', inline: true },
     )
     .setFooter({ text: LIVE_FOOTER })
@@ -140,15 +168,15 @@ export function buildLiveEmbed(session, segments, now, timeZone = DEFAULT_TZ) {
   if (paused) {
     const open = segments.at(-1);
     if (open && open.kind === 'pause') {
-      embed.addFields({ name: 'Pause since', value: formatTime(open.start, timeZone), inline: true });
+      embed.addFields({ name: 'Pause since', value: formatWhen(open.start, now, timeZone), inline: true });
     }
   }
   return embed;
 }
 
 /** Full message payload (embed + buttons) for the live message. */
-export function buildLivePayload(session, segments, now, timeZone = DEFAULT_TZ) {
-  return { embeds: [buildLiveEmbed(session, segments, now, timeZone)], components: buildLiveComponents(session) };
+export function buildLivePayload(session, segments, now, timeZone = DEFAULT_TZ, opts = {}) {
+  return { embeds: [buildLiveEmbed(session, segments, now, timeZone, opts)], components: buildLiveComponents(session) };
 }
 
 /** Final state of the live message after clock-out. */

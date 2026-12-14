@@ -197,3 +197,71 @@ export function computeMonth(sessions, year, month, now, timeZone) {
   const totalShifts = days.reduce((a, d) => a + d.shifts, 0);
   return { year, month, from, to, days, weeks, totalMs, totalShifts };
 }
+
+// ---------------------------------------------------------------------------
+// Wall-clock times typed by the user ("17:30") → instants (DST aware)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a 24-hour clock time: "HH:MM", "H:MM" or "HHMM".
+ * @returns {{ hour: number, minute: number } | null}
+ */
+export function parseClockTime(value) {
+  const s = String(value ?? '').trim();
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s) ?? /^(\d{2})(\d{2})$/.exec(s);
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/**
+ * Every instant at which the local wall clock in `timeZone` shows year-month-day hour:minute.
+ * Usually one; none inside a spring-forward gap; two inside a fall-back overlap.
+ */
+export function wallClockInstants(year, month, day, hour, minute, timeZone) {
+  const guess = Date.UTC(year, month - 1, day, hour, minute);
+  const found = new Set();
+  // The offset before and after any nearby DST change covers every possible match.
+  for (const probe of [guess - DAY, guess, guess + DAY]) {
+    const t = guess - tzOffset(probe, timeZone);
+    const p = localParts(t, timeZone);
+    if (p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute && p.second === 0) {
+      found.add(t);
+    }
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+/** All instants in [from, to] at which the local clock shows hour:minute, ascending. */
+export function localTimeOccurrences(hour, minute, from, to, timeZone) {
+  const result = [];
+  let d = startOfLocalDay(startOfLocalDay(from, timeZone) - 12 * HOUR, timeZone); // one day of margin
+  while (d <= to) {
+    const p = localParts(d + 12 * HOUR, timeZone); // midday is always the same calendar day
+    for (const t of wallClockInstants(p.year, p.month, p.day, hour, minute, timeZone)) {
+      if (t >= from && t <= to) result.push(t);
+    }
+    d = startOfNextLocalDay(d, timeZone);
+  }
+  return result;
+}
+
+/** Latest instant <= `now` at which the local clock showed hour:minute (null only in pathological zones). */
+export function latestLocalTime({ hour, minute }, now, timeZone) {
+  const list = localTimeOccurrences(hour, minute, now - 2 * DAY, now, timeZone);
+  return list.length ? list.at(-1) : null;
+}
+
+/**
+ * Occurrence of hour:minute closest to `ref`, at most `maxDistance` away (ties → the earlier one).
+ * @returns {number | null}
+ */
+export function nearestLocalTime({ hour, minute }, ref, timeZone, maxDistance = 12 * HOUR) {
+  let best = null;
+  for (const t of localTimeOccurrences(hour, minute, ref - maxDistance, ref + maxDistance, timeZone)) {
+    if (best === null || Math.abs(t - ref) < Math.abs(best - ref)) best = t;
+  }
+  return best;
+}

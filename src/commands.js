@@ -1,7 +1,7 @@
 // /klok slash command + live-message buttons: definition + handler logic (testable with fake interactions).
 import { AttachmentBuilder, InteractionContextType, MessageFlags, SlashCommandBuilder } from 'discord.js';
 import { ERR } from './store.js';
-import { computeHistory, computeMonth, DAY, localParts } from './session.js';
+import { computeHistory, computeMonth, DAY, latestLocalTime, localParts, nearestLocalTime, parseClockTime } from './session.js';
 import {
   BUTTON,
   buildHistoryEmbed,
@@ -10,7 +10,9 @@ import {
   buildOutConfirm,
   buildSummaryEmbed,
   formatDuration,
+  formatRange,
   formatTime,
+  formatWhen,
   monthName,
   parseButtonId,
 } from './format.js';
@@ -21,8 +23,29 @@ export const klokCommand = new SlashCommandBuilder()
   .setName(COMMAND_NAME)
   .setDescription('Klok – work time tracking')
   .setContexts(InteractionContextType.Guild)
-  .addSubcommand((s) => s.setName('in').setDescription('Start a shift (clock in)'))
-  .addSubcommand((s) => s.setName('out').setDescription('End your shift (clock out) and show a summary'))
+  .addSubcommand((s) =>
+    s
+      .setName('in')
+      .setDescription('Start a shift (clock in)')
+      .addStringOption((o) =>
+        o.setName('at').setDescription('Forgot to clock in? When you started, 24-hour HH:MM (e.g. 08:30)').setMaxLength(10),
+      ),
+  )
+  .addSubcommand((s) =>
+    s
+      .setName('out')
+      .setDescription('End your shift (clock out) and show a summary')
+      .addStringOption((o) =>
+        o.setName('at').setDescription('Forgot to clock out? When you stopped, 24-hour HH:MM (e.g. 17:30)').setMaxLength(10),
+      ),
+  )
+  .addSubcommand((s) =>
+    s
+      .setName('edit')
+      .setDescription('Fix the start and/or end of your last finished shift')
+      .addStringOption((o) => o.setName('start').setDescription('Correct start time, 24-hour HH:MM').setMaxLength(10))
+      .addStringOption((o) => o.setName('end').setDescription('Correct end time, 24-hour HH:MM').setMaxLength(10)),
+  )
   .addSubcommand((s) => s.setName('pause').setDescription('Start a pause'))
   .addSubcommand((s) => s.setName('unpause').setDescription('End the pause and get back to work'))
   .addSubcommand((s) => s.setName('status').setDescription('Show your current status'))
@@ -49,6 +72,9 @@ export const klokCommand = new SlashCommandBuilder()
 
 export const commandsJson = [klokCommand.toJSON()];
 
+/** User input shown inside `code` (backticks removed so it can't break the formatting). */
+const code = (value) => `\`${String(value).replaceAll('`', "'")}\``;
+
 export const MSG = Object.freeze({
   notAllowed: '🔒 Sorry, only selected users can use this bot. If you think this is a mistake, contact the admin.',
   guildOnly: 'This command only works in a server, not in direct messages.',
@@ -65,6 +91,30 @@ export const MSG = Object.freeze({
   sessionOver: 'This shift has already ended.',
   outDone: '✅ Shift ended. I posted the summary in the channel.',
   outCancelled: "👍 All right, you're still clocked in.",
+  // retroactive times / edit
+  badTime: (value) => `⚠️ ${code(value)} is not a valid time. Use the 24-hour format HH:MM, e.g. \`08:30\` or \`1730\`.`,
+  noSuchTime: (value) => `⚠️ I couldn't find a matching ${code(value)} (clock change?). Please try a different time.`,
+  inTooOld: (at, now, tz) =>
+    `⚠️ The latest ${formatTime(at, tz)} was more than 24 hours ago (${formatWhen(at, now, tz)}). A shift can start at most 24 hours back.`,
+  inOverlap: (at, prevEnd, now, tz) =>
+    `⚠️ Can't start at ${formatWhen(at, now, tz)}: your previous shift ended at ${formatWhen(prevEnd, now, tz)}. Pick a time after that.`,
+  outTooEarly: (at, limit, what, now, tz) =>
+    `⚠️ Can't clock out at ${formatWhen(at, now, tz)}: ${what} at ${formatWhen(limit, now, tz)}. The end has to be later than that. Nothing was changed.`,
+  inFuture: "⚠️ That time is in the future. Nothing was changed.",
+  editNeedsOption: 'Tell me what to fix, e.g. `/klok edit start:08:00`, `/klok edit end:17:30` or both.',
+  editOpenShift: 'You have an open shift. To end it at the right time, use `/klok out at:HH:MM` instead.',
+  editNoShift: "You don't have a finished shift to edit yet.",
+  editNotNear: (field, value, ref, now, tz) =>
+    `⚠️ ${code(value)} isn't within 12 hours of the current ${field} (${formatWhen(ref, now, tz)}). Nothing was changed.`,
+  editStartTooLate: (start, limit, now, tz) =>
+    `⚠️ The start can't be ${formatWhen(start, now, tz)}: it must be before ${formatWhen(limit, now, tz)}, when the first part of the shift ended. Nothing was changed.`,
+  editStartOverlap: (start, prevEnd, now, tz) =>
+    `⚠️ The start can't be ${formatWhen(start, now, tz)}: your previous shift ended at ${formatWhen(prevEnd, now, tz)}. Nothing was changed.`,
+  editEndTooEarly: (end, limit, now, tz) =>
+    `⚠️ The end can't be ${formatWhen(end, now, tz)}: it must be after ${formatWhen(limit, now, tz)}, when the last part of the shift started. Nothing was changed.`,
+  editEndFuture: (end, now, tz) => `⚠️ The end can't be in the future (${formatWhen(end, now, tz)}). Nothing was changed.`,
+  editStale: '⚠️ Your shifts changed in the meantime. Please try again.',
+  edited: (session, tz) => `✏️ Shift corrected: ${formatRange(session.startedAt, session.endedAt, tz)}.`,
 });
 
 /** "1, 2 ,3" → ['1','2','3']; empty/undefined → [] (= everyone allowed). */
@@ -94,6 +144,7 @@ const VIEW_SUBCOMMANDS = new Set(['history', 'month']);
  *   timeZone: string,
  *   allowedUserIds?: string[],   // who may track time (empty = everyone)
  *   allowedChannelIds?: string[], // where Klok works at all (empty = everywhere)
+ *   remindAfterMs?: number,      // long-shift warning on the panel (0 = off)
  *   now?: () => number,
  *   logger?: Pick<Console, 'log' | 'warn' | 'error'>,
  * }} deps
@@ -105,9 +156,11 @@ export function createCommandHandler({
   timeZone,
   allowedUserIds = [],
   allowedChannelIds = [],
+  remindAfterMs = 0,
   now = Date.now,
   logger = console,
 }) {
+  const liveOpts = { remindAfterMs };
   const allowed = new Set(allowedUserIds);
   const allowedChannels = new Set(allowedChannelIds);
   const tz = timeZone;
@@ -130,13 +183,28 @@ export function createCommandHandler({
   const commands = {
     async in(interaction) {
       const t = now();
-      const res = store.clockIn(interaction.user.id, { guildId: interaction.guildId, channelId: interaction.channelId }, t);
-      if (!res.ok) return interaction.reply(ephemeral(MSG.alreadyIn(res.session.startedAt, tz)));
+      const atText = interaction.options.getString?.('at') ?? null;
+      let at = null;
+      if (atText !== null) {
+        const open = store.getOpenSession(interaction.user.id);
+        if (open) return interaction.reply(ephemeral(MSG.alreadyIn(open.startedAt, tz)));
+        const parsed = parseClockTime(atText);
+        if (!parsed) return interaction.reply(ephemeral(MSG.badTime(atText)));
+        at = latestLocalTime(parsed, t, tz);
+        if (at === null) return interaction.reply(ephemeral(MSG.noSuchTime(atText)));
+      }
+      const res = store.clockIn(interaction.user.id, { guildId: interaction.guildId, channelId: interaction.channelId, at }, t);
+      if (!res.ok) {
+        if (res.error === ERR.ALREADY_IN) return interaction.reply(ephemeral(MSG.alreadyIn(res.session.startedAt, tz)));
+        if (res.error === ERR.TOO_OLD) return interaction.reply(ephemeral(MSG.inTooOld(at, t, tz)));
+        if (res.error === ERR.OVERLAP) return interaction.reply(ephemeral(MSG.inOverlap(at, res.limit, t, tz)));
+        return interaction.reply(ephemeral(MSG.inFuture));
+      }
       const session = res.session;
       let response;
       try {
         response = await interaction.reply({
-          ...buildLivePayload(session, store.getSegments(session.id), t, tz),
+          ...buildLivePayload(session, store.getSegments(session.id), t, tz, liveOpts),
           ...SILENT,
           withResponse: true,
         });
@@ -175,17 +243,79 @@ export function createCommandHandler({
     async status(interaction) {
       const session = store.getOpenSession(interaction.user.id);
       if (!session) return interaction.reply(ephemeral(MSG.notIn));
-      return interaction.reply({ ...buildLivePayload(session, store.getSegments(session.id), now(), tz), flags: MessageFlags.Ephemeral });
+      return interaction.reply({
+        ...buildLivePayload(session, store.getSegments(session.id), now(), tz, liveOpts),
+        flags: MessageFlags.Ephemeral,
+      });
     },
 
     async out(interaction) {
-      const res = store.clockOut(interaction.user.id, now());
-      if (!res.ok) return interaction.reply(ephemeral(MSG.notIn));
+      const t = now();
+      const atText = interaction.options.getString?.('at') ?? null;
+      let at = null;
+      if (atText !== null) {
+        if (!store.getOpenSession(interaction.user.id)) return interaction.reply(ephemeral(MSG.notIn));
+        const parsed = parseClockTime(atText);
+        if (!parsed) return interaction.reply(ephemeral(MSG.badTime(atText)));
+        at = latestLocalTime(parsed, t, tz);
+        if (at === null) return interaction.reply(ephemeral(MSG.noSuchTime(atText)));
+      }
+      const res = store.clockOut(interaction.user.id, t, { at });
+      if (!res.ok) {
+        if (res.error === ERR.NOT_IN) return interaction.reply(ephemeral(MSG.notIn));
+        if (res.error === ERR.BEFORE_SEGMENT) {
+          const what = res.kind === 'pause' ? 'your pause started' : res.isFirst ? 'your shift started' : 'you got back to work';
+          return interaction.reply(ephemeral(MSG.outTooEarly(at, res.limit, what, t, tz)));
+        }
+        return interaction.reply(ephemeral(MSG.inFuture));
+      }
       const { session, segments } = res;
       const liveDone = live.update(session.id); // finished → deletes the live message; never rejects
       // Rendering takes well under Discord's 3 s limit, so reply directly (a deferred reply can't be silent).
       await interaction.reply({ ...(await buildSummaryMessage(session, segments)), ...SILENT });
       await liveDone;
+    },
+
+    async edit(interaction) {
+      const t = now();
+      const startText = interaction.options.getString?.('start') ?? null;
+      const endText = interaction.options.getString?.('end') ?? null;
+      if (startText === null && endText === null) return interaction.reply(ephemeral(MSG.editNeedsOption));
+      const startParsed = startText === null ? null : parseClockTime(startText);
+      if (startText !== null && !startParsed) return interaction.reply(ephemeral(MSG.badTime(startText)));
+      const endParsed = endText === null ? null : parseClockTime(endText);
+      if (endText !== null && !endParsed) return interaction.reply(ephemeral(MSG.badTime(endText)));
+      if (store.getOpenSession(interaction.user.id)) return interaction.reply(ephemeral(MSG.editOpenShift));
+      const last = store.getLastFinishedSession(interaction.user.id);
+      if (!last) return interaction.reply(ephemeral(MSG.editNoShift));
+
+      // Each typed time means the occurrence closest to the current value (within ±12 h).
+      let start = null;
+      let end = null;
+      if (startParsed) {
+        start = nearestLocalTime(startParsed, last.startedAt, tz);
+        if (start === null) return interaction.reply(ephemeral(MSG.editNotNear('start', startText, last.startedAt, t, tz)));
+      }
+      if (endParsed) {
+        end = nearestLocalTime(endParsed, last.endedAt, tz);
+        if (end === null) return interaction.reply(ephemeral(MSG.editNotNear('end', endText, last.endedAt, t, tz)));
+      }
+
+      const res = store.editLastShift(interaction.user.id, { sessionId: last.id, start, end }, t);
+      if (!res.ok) {
+        const text = {
+          [ERR.HAS_OPEN]: () => MSG.editOpenShift,
+          [ERR.NO_FINISHED]: () => MSG.editNoShift,
+          [ERR.STALE]: () => MSG.editStale,
+          [ERR.START_TOO_LATE]: () => MSG.editStartTooLate(start, res.limit, t, tz),
+          [ERR.OVERLAP]: () => MSG.editStartOverlap(start, res.limit, t, tz),
+          [ERR.IN_FUTURE]: () => MSG.editEndFuture(end, t, tz),
+          [ERR.END_TOO_EARLY]: () => MSG.editEndTooEarly(end, res.limit, t, tz),
+        }[res.error];
+        return interaction.reply(ephemeral(text ? text() : MSG.error));
+      }
+      const summary = await buildSummaryMessage(res.session, res.segments);
+      return interaction.reply({ content: MSG.edited(res.session, tz), ...summary, flags: MessageFlags.Ephemeral });
     },
 
     async history(interaction) {
@@ -234,7 +364,7 @@ export function createCommandHandler({
       if (action === BUTTON.pause) store.pause(interaction.user.id, now());
       else store.unpause(interaction.user.id, now());
       const fresh = store.getSession(sessionId);
-      await interaction.update(buildLivePayload(fresh, store.getSegments(sessionId), now(), tz));
+      await interaction.update(buildLivePayload(fresh, store.getSegments(sessionId), now(), tz, liveOpts));
       if (!isLiveMessage) await live.update(sessionId); // clicked on an ephemeral status copy
       return;
     }

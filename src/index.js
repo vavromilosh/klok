@@ -2,7 +2,7 @@
 import http from 'node:http';
 import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { openStore } from './store.js';
-import { createLiveUpdater } from './live.js';
+import { createLiveUpdater, parseRemindAfterHours } from './live.js';
 import { createCommandHandler, parseAllowedUserIds } from './commands.js';
 import { DEFAULT_TZ } from './format.js';
 
@@ -29,6 +29,10 @@ try {
 const allowedUserIds = parseAllowedUserIds(process.env.ALLOWED_USER_IDS);
 const allowedChannelIds = parseAllowedUserIds(process.env.ALLOWED_CHANNEL_IDS);
 const dataDir = process.env.DATA_DIR?.trim() || './data';
+const remindAfterMs = parseRemindAfterHours(process.env.REMIND_AFTER_HOURS);
+if (remindAfterMs === null) {
+  fail(`Invalid REMIND_AFTER_HOURS="${process.env.REMIND_AFTER_HOURS}" (a number of hours, e.g. 10; 0 turns reminders off).`);
+}
 
 process.on('unhandledRejection', (reason) => console.error('[process] Unhandled rejection:', reason));
 process.on('uncaughtException', (err) => console.error('[process] Uncaught exception:', err));
@@ -52,8 +56,16 @@ import('./timeline.js').then(
 );
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
-const live = createLiveUpdater({ client, store, timeZone });
-const handleInteraction = createCommandHandler({ store, live, renderTimeline, timeZone, allowedUserIds, allowedChannelIds });
+const live = createLiveUpdater({ client, store, timeZone, remindAfterMs });
+const handleInteraction = createCommandHandler({
+  store,
+  live,
+  renderTimeline,
+  timeZone,
+  allowedUserIds,
+  allowedChannelIds,
+  remindAfterMs,
+});
 
 client.once(Events.ClientReady, (c) => {
   const open = store.listOpenSessions().length;
@@ -61,6 +73,7 @@ client.once(Events.ClientReady, (c) => {
     `✔ Logged in as ${c.user.tag}. Time zone: ${timeZone}. ` +
       `Allowed users: ${allowedUserIds.length ? allowedUserIds.join(', ') : 'everyone'}. ` +
       `Channels: ${allowedChannelIds.length ? allowedChannelIds.join(', ') : 'all'}. ` +
+      `Long-shift reminder: ${remindAfterMs ? `after ${remindAfterMs / 3_600_000} h` : 'off'}. ` +
       `Open shifts: ${open}.`,
   );
   const guilds = [...c.guilds.cache.values()].map((g) => `${g.name} (${g.id})`);

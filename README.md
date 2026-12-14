@@ -19,6 +19,7 @@
 - **Live panel.** `/klok in` posts a panel with your worked time. It updates every minute and has **Pause / End pause / Clock out** buttons.
 - **Safe clock-out.** The *Clock out* button asks for confirmation first, and only the owner of a shift can press its buttons.
 - **Shift summary.** When you clock out, the live panel disappears and is replaced by a summary: date, start–end, time worked, pauses, and a **12-hour timeline** image centred on your shift. Work is green, pauses are red, off-work time is gray.
+- **Forgot to clock in or out?** Give the real time (`/klok out at:17:30`) or fix your last shift afterwards (`/klok edit`). Klok also sends you one private reminder if a shift has been open for unusually long.
 - **History and monthly totals.** `/klok history` shows the last 7 days. `/klok month` shows a month by day and by week, with days worked and the average per day.
 - **View a teammate's time.** `/klok month person:@someone month:December` (visible only to you).
 - **Quiet by design.** Public messages are sent as *silent* messages, so nobody gets a sound, push notification or ping.
@@ -29,12 +30,22 @@
 
 | Command | What it does |
 |---|---|
-| `/klok in` | Start a shift and post the live panel |
+| `/klok in [at]` | Start a shift and post the live panel. `at:08:30` starts it at that time instead of now |
 | `/klok pause` / `/klok unpause` | Start / end a pause (or use the buttons) |
-| `/klok out` | End the shift and post the summary with the timeline |
+| `/klok out [at]` | End the shift and post the summary with the timeline. `at:17:30` ends it at that time instead of now |
+| `/klok edit [start] [end]` | Fix the start and/or end of your last finished shift (only you see the result) |
 | `/klok status` | Show your current shift (only you see it) |
 | `/klok history [person]` | Last 7 days |
 | `/klok month [person] [month] [year] [share]` | Monthly summary. `share:True` posts it to the channel |
+
+Times are 24-hour local times (`TZ_NAME`): `17:30`, `9:05` and `0905` all work.
+
+### Forgot to clock out?
+
+- **Still clocked in:** `/klok out at:17:30` ends the shift at 17:30 (the most recent 17:30, so after midnight `at:23:00` means yesterday evening). If you were on a pause, the pause ends then too. The time must be after the start of your current work block or pause.
+- **Forgot to clock in:** `/klok in at:08:30` starts the shift at 08:30. It can go back at most 24 hours and can't overlap your previous shift.
+- **Already clocked out at the wrong time:** `/klok edit end:17:30` (or `start:08:00`, or both) fixes your most recent finished shift. Each time is placed within 12 hours of the current value, so night shifts work too. Pauses inside the shift stay as they are. You get the corrected summary privately.
+- **Reminder:** if a shift has been open for longer than `REMIND_AFTER_HOURS` (default 10 h), Klok sends you **one** direct message and shows a warning on the live panel. If your DMs are closed, you only see the warning on the panel.
 
 ---
 
@@ -81,6 +92,7 @@ Fill in `.env`:
 | `ALLOWED_CHANNEL_IDS` | no | Comma-separated channel IDs where Klok works. Empty = everywhere |
 | `TZ_NAME` | no | IANA time zone for times and days, default `Europe/Bratislava` |
 | `DATA_DIR` | no | Folder for the `klok.db` database, default `./data` |
+| `REMIND_AFTER_HOURS` | no | Send one "still working?" DM when a shift has been open this many hours, default `10`. `0` turns it off |
 | `PORT` | no | If set, starts a tiny health endpoint (`200 ok`) for hosts that need an open port |
 
 > **How to get IDs:** in Discord go to *User Settings → Advanced → Developer Mode*. Then right-click a user, channel or server → **Copy ID**.
@@ -155,7 +167,7 @@ src/
   index.js            entry point: env checks, Discord client, health server
   commands.js         /klok command definition + command & button handlers
   format.js           embeds, buttons, durations and dates
-  live.js             updates every open live panel once a minute
+  live.js             updates every open live panel once a minute, sends long-shift reminders
   session.js          pure time math (totals, days, months, time zones / DST)
   store.js            SQLite storage (node:sqlite)
   timeline.js         renders the timeline PNG (@napi-rs/canvas)

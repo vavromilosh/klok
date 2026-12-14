@@ -4,6 +4,7 @@ import {
   formatDuration, formatTime, formatDate, formatShortDay, plural, formatRange,
   buildLiveEmbed, buildSummaryEmbed, buildFinalLiveEmbed, buildHistoryEmbed, COLORS,
   buildLiveComponents, buildMonthEmbed, buildOutConfirm, parseButtonId, buttonId,
+  formatWhen, isLongShift, buildReminderText, buildLivePayload,
 } from '../src/format.js';
 import { MINUTE, HOUR, computeHistory } from '../src/session.js';
 
@@ -119,4 +120,43 @@ test('button ids round-trip and live components follow state', () => {
   assert.deepEqual(buildLiveComponents({ ...session, status: 'done' }), []);
   const confirm = buildOutConfirm(session, [{ kind: 'work', start: session.startedAt, end: null }], session.startedAt + HOUR);
   assert.match(confirm.content, /1 h/);
+});
+
+// ---- forgotten clock-out ----------------------------------------------------------
+test('formatWhen adds the day only when it differs from the reference', () => {
+  const ref = at('2026-12-14T16:00:00Z');
+  assert.equal(formatWhen(at('2026-12-14T07:00:00Z'), ref, TZ), '08:00');
+  assert.equal(formatWhen(at('2026-12-13T21:30:00Z'), ref, TZ), 'Sun 13 Dec 22:30');
+});
+
+test('live embed shows the start day when the shift began on another day', () => {
+  const s = { ...session, startedAt: at('2026-12-13T21:00:00Z') }; // Sun 22:00
+  const e = buildLiveEmbed(s, [{ kind: 'work', start: s.startedAt, end: null }], at('2026-12-14T01:00:00Z'), TZ).toJSON();
+  assert.equal(e.fields.find((f) => f.name === 'Started').value, 'Sun 13 Dec 22:00');
+});
+
+test('isLongShift', () => {
+  assert.equal(isLongShift(session, session.startedAt + 10 * HOUR, 10 * HOUR), true);
+  assert.equal(isLongShift(session, session.startedAt + 10 * HOUR - 1, 10 * HOUR), false);
+  assert.equal(isLongShift(session, session.startedAt + 99 * HOUR, 0), false); // disabled
+  assert.equal(isLongShift({ ...session, status: 'done' }, session.startedAt + 99 * HOUR, HOUR), false);
+});
+
+test('live embed warns once the shift is longer than the reminder threshold', () => {
+  const segs = [{ kind: 'work', start: session.startedAt, end: null }];
+  const before = buildLiveEmbed(session, segs, session.startedAt + 9 * HOUR, TZ, { remindAfterMs: 10 * HOUR }).toJSON();
+  assert.doesNotMatch(before.description, /⚠️/);
+  const after = buildLiveEmbed(session, segs, session.startedAt + 10 * HOUR + 5 * MINUTE, TZ, { remindAfterMs: 10 * HOUR }).toJSON();
+  assert.match(after.description, /## ⏱️ 10 h 5 min\n⚠️ Clocked in for over 10 h\. Forgot to clock out\? Use `\/klok out at:HH:MM`\./);
+  const off = buildLivePayload(session, segs, session.startedAt + 50 * HOUR, TZ).embeds[0].toJSON();
+  assert.doesNotMatch(off.description, /⚠️/); // no threshold given → no warning
+});
+
+test('buildReminderText', () => {
+  const s = { ...session, channelId: 'c9' };
+  assert.equal(
+    buildReminderText(s, s.startedAt + 10 * HOUR + 7 * MINUTE, TZ),
+    "⏰ You've been clocked in for 10 h (since 08:00). Still working? If you forgot to clock out, use `/klok out at:HH:MM` in <#c9>.",
+  );
+  assert.match(buildReminderText({ ...s, channelId: null }, s.startedAt + 30 * MINUTE, TZ), /for 30 min .*HH:MM`\.$/);
 });

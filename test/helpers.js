@@ -33,14 +33,28 @@ export const silentLogger = () => {
 };
 
 /** Fake Discord client whose channels can edit messages; behaviour per channel is configurable. */
-export function fakeClient({ editImpl } = {}) {
+export function fakeClient({ editImpl, dmImpl } = {}) {
   const edits = [];
   const deletes = [];
   const sent = [];
+  const dms = [];
   return {
     edits,
     deletes,
     sent,
+    dms,
+    users: {
+      async fetch(userId) {
+        return {
+          id: userId,
+          async send(payload) {
+            if (dmImpl) await dmImpl(userId, payload);
+            dms.push({ userId, payload });
+            return { id: 'dm-' + dms.length };
+          },
+        };
+      },
+    },
     channels: {
       async fetch(channelId) {
         return {
@@ -87,6 +101,7 @@ export function fakeInteraction({ sub, userId = 'u1', guildId = 'g1', channelId 
     options: {
       getSubcommand: () => sub,
       getInteger: (n) => options[n] ?? null,
+      getString: (n) => options[n] ?? null,
       getBoolean: (n) => options[n] ?? null,
       getUser: (n) => options[n] ?? null,
     },

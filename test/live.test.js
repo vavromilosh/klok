@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLiveUpdater, isPermanentEditError } from '../src/live.js';
-import { MINUTE } from '../src/session.js';
+import { createLiveUpdater, isPermanentEditError, parseRemindAfterHours } from '../src/live.js';
+import { MINUTE, HOUR } from '../src/session.js';
 import { tempStore, fakeClient, silentLogger } from './helpers.js';
 
 const TZ = 'Europe/Bratislava';
@@ -108,4 +108,117 @@ test('isPermanentEditError', () => {
   assert.equal(isPermanentEditError({ status: 404 }), true);
   assert.equal(isPermanentEditError(new Error('ECONNRESET')), false);
   assert.equal(isPermanentEditError(undefined), false);
+});
+
+// ---- long-shift reminder ------------------------------------------------------------
+function remindSetup(t, { client = fakeClient(), remindAfterMs = 10 * HOUR } = {}) {
+  const ts = tempStore();
+  t.after(ts.cleanup);
+  let clock = 0;
+  const logger = silentLogger();
+  const make = (store) => createLiveUpdater({ client, store, timeZone: TZ, now: () => clock, logger, remindAfterMs });
+  const live = make(ts.store);
+  return { ts, client, logger, live, make, store: ts.store, setNow: (v) => (clock = v) };
+}
+
+test('parseRemindAfterHours', () => {
+  assert.equal(parseRemindAfterHours(undefined), 10 * HOUR);
+  assert.equal(parseRemindAfterHours(''), 10 * HOUR);
+  assert.equal(parseRemindAfterHours(' 8 '), 8 * HOUR);
+  assert.equal(parseRemindAfterHours('1.5'), 1.5 * HOUR);
+  assert.equal(parseRemindAfterHours('0'), 0);
+  for (const bad of ['-1', 'ten', '1e3', '10h']) assert.equal(parseRemindAfterHours(bad), null, bad);
+});
+
+test('reminder: one DM after the threshold, never again (also after restart)', async (t) => {
+  const ctx = remindSetup(t);
+  const a = ctx.store.clockIn('a', { channelId: 'work' }, 0).session;
+  ctx.store.setMessage(a.id, 'work', 'ma');
+  ctx.setNow(10 * HOUR - MINUTE);
+  await ctx.live.tick();
+  assert.equal(ctx.client.dms.length, 0);
+  assert.doesNotMatch(ctx.client.edits.at(-1).embed.description, /⚠️/);
+
+  ctx.setNow(10 * HOUR);
+  await ctx.live.tick();
+  assert.equal(ctx.client.dms.length, 1);
+  assert.equal(ctx.client.dms[0].userId, 'a');
+  assert.match(ctx.client.dms[0].payload.content, /^⏰ You've been clocked in for 10 h \(since 01:00\)\. Still working\?.*`\/klok out at:HH:MM` in <#work>\.$/);
+  assert.equal(ctx.store.getSession(a.id).remindedAt, 10 * HOUR);
+  assert.match(ctx.client.edits.at(-1).embed.description, /⚠️ Clocked in for over 10 h/); // panel warning
+
+  ctx.setNow(11 * HOUR);
+  await ctx.live.tick();
+  assert.equal(ctx.client.dms.length, 1);
+
+  // restart: a fresh updater on the reopened DB doesn't resend
+  const s2 = ctx.ts.reopen();
+  t.after(() => s2.close());
+  const live2 = ctx.make(s2);
+  await live2.tick();
+  assert.equal(ctx.client.dms.length, 1);
+});
+
+test('reminder works for shifts without a live panel, and per shift', async (t) => {
+  const ctx = remindSetup(t, { remindAfterMs: HOUR });
+  ctx.store.clockIn('a', {}, 0); // no message
+  ctx.setNow(2 * HOUR);
+  await ctx.live.tick();
+  assert.deepEqual(ctx.client.dms.map((d) => d.userId), ['a']);
+  assert.equal(ctx.client.edits.length, 0);
+  // a new shift gets its own reminder
+  ctx.store.clockOut('a', 2 * HOUR);
+  ctx.store.clockIn('a', {}, 2 * HOUR);
+  ctx.setNow(3 * HOUR);
+  await ctx.live.tick();
+  assert.equal(ctx.client.dms.length, 2);
+});
+
+test('reminder: closed DMs → logged once, marked as sent, no retry, no crash', async (t) => {
+  let attempts = 0;
+  const client = fakeClient({
+    dmImpl: async () => { attempts++; throw Object.assign(new Error('Cannot send messages to this user'), { code: 50007 }); },
+  });
+  const ctx = remindSetup(t, { client });
+  const a = ctx.store.clockIn('a', {}, 0).session;
+  ctx.store.setMessage(a.id, 'c', 'm');
+  for (const h of [10, 11, 12]) {
+    ctx.setNow(h * HOUR);
+    await ctx.live.tick();
+  }
+  assert.equal(attempts, 1);
+  assert.equal(ctx.logger.logs.warn.filter((l) => l.includes('[remind]')).length, 1);
+  assert.match(ctx.logger.logs.warn[0], /50007/);
+  assert.equal(ctx.store.getSession(a.id).remindedAt, 10 * HOUR);
+  assert.equal(client.edits.length, 3); // the panel kept updating
+});
+
+test('reminder: users.fetch failure is handled too', async (t) => {
+  const client = fakeClient();
+  client.users.fetch = async () => { throw new Error('Unknown User'); };
+  const ctx = remindSetup(t, { client });
+  ctx.store.clockIn('a', {}, 0);
+  ctx.setNow(10 * HOUR);
+  await ctx.live.tick();
+  await ctx.live.tick();
+  assert.equal(ctx.logger.logs.warn.length, 1);
+  assert.notEqual(ctx.store.getOpenSession('a').remindedAt, null);
+});
+
+test('reminder disabled with 0, and paused shifts count from the start', async (t) => {
+  const off = remindSetup(t, { remindAfterMs: 0 });
+  const a = off.store.clockIn('a', {}, 0).session;
+  off.store.setMessage(a.id, 'c', 'm');
+  off.setNow(100 * HOUR);
+  await off.live.tick();
+  assert.equal(off.client.dms.length, 0);
+  assert.equal(off.store.getSession(a.id).remindedAt, null);
+  assert.doesNotMatch(off.client.edits[0].embed.description, /⚠️/);
+
+  const on = remindSetup(t, { remindAfterMs: 2 * HOUR });
+  on.store.clockIn('b', {}, 0);
+  on.store.pause('b', HOUR);
+  on.setNow(2 * HOUR);
+  await on.live.tick();
+  assert.equal(on.client.dms.length, 1);
 });
