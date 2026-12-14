@@ -1,6 +1,6 @@
 // English text formatting and embed builders.
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
-import { HOUR, MINUTE, computeTotals, dayKey } from './session.js';
+import { HOUR, MINUTE, computeTotals, dayKey, lastLocalDays } from './session.js';
 
 export const DEFAULT_TZ = 'Europe/Bratislava';
 export const COLORS = {
@@ -83,6 +83,46 @@ export function formatWhen(ms, ref, timeZone = DEFAULT_TZ) {
   return `${formatShortDay(ms, timeZone)} ${formatTime(ms, timeZone)}`;
 }
 
+/** "Mon 14 Dec 18:30" – always with the day (used in errors, so the resolved time is unambiguous). */
+export function formatDayTime(ms, timeZone = DEFAULT_TZ) {
+  return `${formatShortDay(ms, timeZone)} ${formatTime(ms, timeZone)}`;
+}
+
+/** Discord limits autocomplete choices to 25, with names of at most 100 characters. */
+export const MAX_CHOICES = 25;
+const choiceName = (name) => (name.length > 100 ? `${name.slice(0, 99)}…` : name);
+
+/** Keep choices whose name contains `typed` (case-insensitive), at most 25. */
+export function filterChoices(choices, typed) {
+  const needle = String(typed ?? '').trim().toLowerCase();
+  return choices
+    .filter((c) => !needle || c.name.toLowerCase().includes(needle))
+    .slice(0, MAX_CHOICES)
+    .map((c) => ({ name: choiceName(c.name), value: c.value }));
+}
+
+/**
+ * Autocomplete choices for the `date` option: today and the previous 7 local days, newest first.
+ * [{ name: 'Today · Mon 14 Dec', value: '2026-12-14' }, { name: 'Yesterday · Sun 13 Dec', … }, { name: 'Sat 12 Dec', … }]
+ */
+export function buildDateChoices(now, timeZone = DEFAULT_TZ, days = 8) {
+  return lastLocalDays(now, timeZone, days)
+    .reverse()
+    .map((d, i) => {
+      const label = formatShortDay(d.from, timeZone);
+      return { name: i === 0 ? `Today · ${label}` : i === 1 ? `Yesterday · ${label}` : label, value: d.key };
+    });
+}
+
+/** "Mon 14 Dec · 08:02–16:14 · 7 h 47 min" (overnight: "Sun 13 Dec · 22:00–Mon 14 Dec 02:00 · 4 h"). */
+export function buildShiftChoiceName(session, segments, timeZone = DEFAULT_TZ) {
+  const end = session.endedAt ?? segments.at(-1)?.end ?? session.startedAt;
+  const t = computeTotals(segments, end);
+  const sameDay = dayKey(session.startedAt, timeZone) === dayKey(end, timeZone);
+  const endText = sameDay ? formatTime(end, timeZone) : formatDayTime(end, timeZone);
+  return `${formatShortDay(session.startedAt, timeZone)} · ${formatTime(session.startedAt, timeZone)}–${endText} · ${formatDuration(t.workMs)}`;
+}
+
 /** True once an open shift has been running for at least `remindAfterMs` (0 = never). */
 export function isLongShift(session, now, remindAfterMs) {
   return remindAfterMs > 0 && session.status !== 'done' && now - session.startedAt >= remindAfterMs;
@@ -96,7 +136,7 @@ export function buildReminderText(session, now, timeZone = DEFAULT_TZ) {
   const where = session.channelId ? ` in <#${session.channelId}>` : '';
   return (
     `⏰ You've been clocked in for ${roughDuration(now - session.startedAt)} (since ${formatWhen(session.startedAt, now, timeZone)}). ` +
-    `Still working? If you forgot to clock out, use \`/klok out at:HH:MM\`${where}.`
+    `Still working? If you forgot to clock out, use \`/klok out time:HH:MM\`${where} (add \`date:\` if it was another day).`
   );
 }
 
@@ -153,7 +193,7 @@ export function buildLiveEmbed(session, segments, now, timeZone = DEFAULT_TZ, { 
   let description = `<@${session.userId}>\n## ⏱️ ${formatDuration(t.workMs)}`;
   if (isLongShift(session, now, remindAfterMs)) {
     description +=
-      `\n⚠️ Clocked in for over ${formatDuration(remindAfterMs)}. Forgot to clock out? Use \`/klok out at:HH:MM\`.`;
+      `\n⚠️ Clocked in for over ${formatDuration(remindAfterMs)}. Forgot to clock out? Use \`/klok out time:HH:MM\`.`;
   }
   const embed = new EmbedBuilder()
     .setColor(paused ? COLORS.pause : COLORS.work)

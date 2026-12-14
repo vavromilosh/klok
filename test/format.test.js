@@ -5,6 +5,7 @@ import {
   buildLiveEmbed, buildSummaryEmbed, buildFinalLiveEmbed, buildHistoryEmbed, COLORS,
   buildLiveComponents, buildMonthEmbed, buildOutConfirm, parseButtonId, buttonId,
   formatWhen, isLongShift, buildReminderText, buildLivePayload,
+  formatDayTime, filterChoices, buildDateChoices, buildShiftChoiceName, MAX_CHOICES,
 } from '../src/format.js';
 import { MINUTE, HOUR, computeHistory } from '../src/session.js';
 
@@ -147,7 +148,7 @@ test('live embed warns once the shift is longer than the reminder threshold', ()
   const before = buildLiveEmbed(session, segs, session.startedAt + 9 * HOUR, TZ, { remindAfterMs: 10 * HOUR }).toJSON();
   assert.doesNotMatch(before.description, /⚠️/);
   const after = buildLiveEmbed(session, segs, session.startedAt + 10 * HOUR + 5 * MINUTE, TZ, { remindAfterMs: 10 * HOUR }).toJSON();
-  assert.match(after.description, /## ⏱️ 10 h 5 min\n⚠️ Clocked in for over 10 h\. Forgot to clock out\? Use `\/klok out at:HH:MM`\./);
+  assert.match(after.description, /## ⏱️ 10 h 5 min\n⚠️ Clocked in for over 10 h\. Forgot to clock out\? Use `\/klok out time:HH:MM`\./);
   const off = buildLivePayload(session, segs, session.startedAt + 50 * HOUR, TZ).embeds[0].toJSON();
   assert.doesNotMatch(off.description, /⚠️/); // no threshold given → no warning
 });
@@ -156,7 +157,51 @@ test('buildReminderText', () => {
   const s = { ...session, channelId: 'c9' };
   assert.equal(
     buildReminderText(s, s.startedAt + 10 * HOUR + 7 * MINUTE, TZ),
-    "⏰ You've been clocked in for 10 h (since 08:00). Still working? If you forgot to clock out, use `/klok out at:HH:MM` in <#c9>.",
+    "⏰ You've been clocked in for 10 h (since 08:00). Still working? If you forgot to clock out, use `/klok out time:HH:MM` in <#c9> (add `date:` if it was another day).",
   );
-  assert.match(buildReminderText({ ...s, channelId: null }, s.startedAt + 30 * MINUTE, TZ), /for 30 min .*HH:MM`\.$/);
+  assert.match(buildReminderText({ ...s, channelId: null }, s.startedAt + 30 * MINUTE, TZ), /for 30 min .*HH:MM` \(add `date:`/);
+});
+
+test('formatDayTime always includes the day', () => {
+  assert.equal(formatDayTime(at('2026-12-14T17:30:00Z'), TZ), 'Mon 14 Dec 18:30');
+});
+
+test('buildDateChoices: today + previous 7 days, newest first, ISO values', () => {
+  const choices = buildDateChoices(at('2026-12-14T10:00:00Z'), TZ);
+  assert.equal(choices.length, 8);
+  assert.deepEqual(choices.slice(0, 3), [
+    { name: 'Today · Mon 14 Dec', value: '2026-12-14' },
+    { name: 'Yesterday · Sun 13 Dec', value: '2026-12-13' },
+    { name: 'Sat 12 Dec', value: '2026-12-12' },
+  ]);
+  assert.deepEqual(choices.at(-1), { name: 'Mon 7 Dec', value: '2026-12-07' });
+  // just after local midnight, "today" is already the new day
+  assert.equal(buildDateChoices(at('2026-12-14T23:10:00Z'), TZ)[0].value, '2026-12-15');
+});
+
+test('filterChoices: case-insensitive substring on the name, max 25, names ≤ 100 chars', () => {
+  const choices = buildDateChoices(at('2026-12-14T10:00:00Z'), TZ);
+  assert.deepEqual(filterChoices(choices, 'yes').map((c) => c.value), ['2026-12-13']);
+  assert.deepEqual(filterChoices(choices, 'SAT').map((c) => c.value), ['2026-12-12']);
+  assert.equal(filterChoices(choices, '').length, 8);
+  assert.deepEqual(filterChoices(choices, 'xyz'), []);
+  const many = Array.from({ length: 40 }, (_, i) => ({ name: `n${i}`, value: String(i) }));
+  assert.equal(filterChoices(many, '').length, MAX_CHOICES);
+  const long = filterChoices([{ name: 'x'.repeat(150), value: '1' }], '');
+  assert.equal(long[0].name.length, 100);
+});
+
+test('buildShiftChoiceName: day · range · worked time', () => {
+  const s = { id: 3, userId: 'u', status: 'done', startedAt: at('2026-12-14T07:02:00Z'), endedAt: at('2026-12-14T15:14:00Z') };
+  const segs = [
+    { kind: 'work', start: s.startedAt, end: at('2026-12-14T11:00:00Z') },
+    { kind: 'pause', start: at('2026-12-14T11:00:00Z'), end: at('2026-12-14T11:25:00Z') },
+    { kind: 'work', start: at('2026-12-14T11:25:00Z'), end: s.endedAt },
+  ];
+  assert.equal(buildShiftChoiceName(s, segs, TZ), 'Mon 14 Dec · 08:02–16:14 · 7 h 47 min');
+  const night = { ...s, startedAt: at('2026-12-13T21:00:00Z'), endedAt: at('2026-12-14T01:00:00Z') };
+  assert.equal(
+    buildShiftChoiceName(night, [{ kind: 'work', start: night.startedAt, end: night.endedAt }], TZ),
+    'Sun 13 Dec · 22:00–Mon 14 Dec 02:00 · 4 h',
+  );
 });

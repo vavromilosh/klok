@@ -234,34 +234,57 @@ export function wallClockInstants(year, month, day, hour, minute, timeZone) {
   return [...found].sort((a, b) => a - b);
 }
 
-/** All instants in [from, to] at which the local clock shows hour:minute, ascending. */
-export function localTimeOccurrences(hour, minute, from, to, timeZone) {
-  const result = [];
-  let d = startOfLocalDay(startOfLocalDay(from, timeZone) - 12 * HOUR, timeZone); // one day of margin
-  while (d <= to) {
-    const p = localParts(d + 12 * HOUR, timeZone); // midday is always the same calendar day
-    for (const t of wallClockInstants(p.year, p.month, p.day, hour, minute, timeZone)) {
-      if (t >= from && t <= to) result.push(t);
-    }
-    d = startOfNextLocalDay(d, timeZone);
-  }
-  return result;
+/** Does year-month-day exist in the Gregorian calendar? */
+function isRealDate(year, month, day) {
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
-/** Latest instant <= `now` at which the local clock showed hour:minute (null only in pathological zones). */
-export function latestLocalTime({ hour, minute }, now, timeZone) {
-  const list = localTimeOccurrences(hour, minute, now - 2 * DAY, now, timeZone);
-  return list.length ? list.at(-1) : null;
+/** 'YYYY-MM-DD' → { year, month, day } (no validation). */
+export function parseDayKey(key) {
+  const [year, month, day] = String(key).split('-').map(Number);
+  return { year, month, day };
 }
 
 /**
- * Occurrence of hour:minute closest to `ref`, at most `maxDistance` away (ties → the earlier one).
- * @returns {number | null}
+ * Parse a calendar date typed by the user (local to `timeZone`):
+ * "2026-12-12", "12.12.", "12.12", "12.12.2026", "12. 12. 2026", "today", "yesterday".
+ * Without a year: the most recent such date that is not in the future.
+ * @returns {{ year: number, month: number, day: number } | null}
  */
-export function nearestLocalTime({ hour, minute }, ref, timeZone, maxDistance = 12 * HOUR) {
-  let best = null;
-  for (const t of localTimeOccurrences(hour, minute, ref - maxDistance, ref + maxDistance, timeZone)) {
-    if (best === null || Math.abs(t - ref) < Math.abs(best - ref)) best = t;
+export function parseDateInput(value, now, timeZone) {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'today') return parseDayKey(dayKey(now, timeZone));
+  if (s === 'yesterday') return parseDayKey(dayKey(startOfLocalDay(now, timeZone) - 12 * HOUR, timeZone));
+  let year;
+  let month;
+  let day;
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+  if (m) {
+    [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  } else {
+    m = /^(\d{1,2})\.\s*(\d{1,2})(?:\.\s*(\d{4})?)?$/.exec(s);
+    if (!m) return null;
+    day = Number(m[1]);
+    month = Number(m[2]);
+    if (m[3]) year = Number(m[3]);
+    else {
+      const today = localParts(now, timeZone);
+      year = today.year;
+      // In the future this year → last year (e.g. "31.12." typed on 2 January).
+      if (month > today.month || (month === today.month && day > today.day)) year -= 1;
+    }
   }
-  return best;
+  return isRealDate(year, month, day) ? { year, month, day } : null;
+}
+
+/**
+ * Instant of local date + clock time in `timeZone`.
+ * Spring-forward gap → null; autumn overlap → the earlier instant.
+ */
+export function localDateTime({ year, month, day }, { hour, minute }, timeZone) {
+  const list = wallClockInstants(year, month, day, hour, minute, timeZone);
+  return list.length ? list[0] : null;
 }

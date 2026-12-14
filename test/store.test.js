@@ -142,7 +142,7 @@ test('close is idempotent', (t) => {
 // ---- retroactive clock in / out ------------------------------------------------
 const H = 3_600_000;
 
-test('clockIn with `at`: starts in the past, validated', (t) => {
+test('clockIn with `at`: starts in the past (up to 7 days), validated', (t) => {
   const ts = tempStore();
   t.after(ts.cleanup);
   const s = ts.store;
@@ -155,7 +155,8 @@ test('clockIn with `at`: starts in the past, validated', (t) => {
   assert.equal(r.ok, true);
   assert.equal(r.session.startedAt, now - 2 * H);
   assert.deepEqual(s.getSegments(r.session.id), [{ kind: 'work', start: now - 2 * H, end: null }]);
-  // exactly 24 h back is still allowed
+  // exactly MAX_BACKDATE_MS back is still allowed
+  assert.equal(MAX_BACKDATE_MS, 8 * 24 * H);
   s.clockOut('u1', now);
   assert.equal(s.clockIn('u2', { at: now - MAX_BACKDATE_MS }, now).ok, true);
 });
@@ -223,12 +224,12 @@ function finishedShift(s, user, start, end, pauses = []) {
   return s.clockOut(user, end).session;
 }
 
-test('editLastShift moves only the first start and the last end; pauses stay', (t) => {
+test('editShift moves only the first start and the last end; pauses stay', (t) => {
   const ts = tempStore();
   t.after(ts.cleanup);
   const s = ts.store;
   const sess = finishedShift(s, 'u1', 8 * H, 16 * H, [[12 * H, 13 * H]]);
-  const r = s.editLastShift('u1', { sessionId: sess.id, start: 7 * H, end: 17 * H }, 20 * H);
+  const r = s.editShift('u1', sess.id, { start: 7 * H, end: 17 * H }, 20 * H);
   assert.equal(r.ok, true);
   assert.equal(r.session.startedAt, 7 * H);
   assert.equal(r.session.endedAt, 17 * H);
@@ -239,59 +240,98 @@ test('editLastShift moves only the first start and the last end; pauses stay', (
     { kind: 'work', start: 13 * H, end: 17 * H },
   ]);
   assert.deepEqual(s.getSegments(sess.id), r.segments);
-  // only the end
-  const r2 = s.editLastShift('u1', { sessionId: sess.id, end: 15 * H }, 20 * H);
+  const r2 = s.editShift('u1', sess.id, { end: 15 * H }, 20 * H); // only the end
   assert.equal(r2.session.startedAt, 7 * H);
   assert.equal(r2.segments.at(-1).end, 15 * H);
 });
 
-test('editLastShift validation leaves the shift untouched', (t) => {
+test('editShift validation leaves the shift untouched', (t) => {
   const ts = tempStore();
   t.after(ts.cleanup);
   const s = ts.store;
   finishedShift(s, 'u1', 2 * H, 4 * H);
   const sess = finishedShift(s, 'u1', 8 * H, 16 * H, [[12 * H, 13 * H]]);
   const before = s.getSegments(sess.id);
-  const e = (change, now = 20 * H) => s.editLastShift('u1', { sessionId: sess.id, ...change }, now);
+  const e = (change, now = 20 * H) => s.editShift('u1', sess.id, change, now);
   assert.deepEqual(e({ start: 12 * H }), { ok: false, error: ERR.START_TOO_LATE, limit: 12 * H, session: sess });
   assert.equal(e({ start: 3 * H }).error, ERR.OVERLAP);
   assert.equal(e({ start: 3 * H }).limit, 4 * H);
-  assert.equal(e({ start: 4 * H }, 20 * H).ok, true); // touching the previous shift is fine
-  s.editLastShift('u1', { sessionId: sess.id, start: 8 * H }, 20 * H);
+  assert.equal(e({ start: 4 * H }).ok, true); // touching the previous shift is fine
+  s.editShift('u1', sess.id, { start: 8 * H }, 20 * H);
   assert.equal(e({ end: 13 * H }).error, ERR.END_TOO_EARLY);
   assert.equal(e({ end: 13 * H }).limit, 13 * H);
   assert.equal(e({ end: 21 * H }).error, ERR.IN_FUTURE);
   assert.equal(e({ end: 21 * H }, 21 * H).ok, true); // == now is fine
-  s.editLastShift('u1', { sessionId: sess.id, end: 16 * H }, 21 * H);
+  s.editShift('u1', sess.id, { end: 16 * H }, 21 * H);
   assert.deepEqual(s.getSegments(sess.id), before);
   assert.equal(s.getSession(sess.id).startedAt, 8 * H);
   assert.equal(s.getSession(sess.id).endedAt, 16 * H);
 });
 
-test('editLastShift single segment: start must stay before the (new) end', (t) => {
+test('editShift: any finished shift, bounded by the previous and the next shift', (t) => {
+  const ts = tempStore();
+  t.after(ts.cleanup);
+  const s = ts.store;
+  const a = finishedShift(s, 'u1', 1 * H, 3 * H);
+  const b = finishedShift(s, 'u1', 5 * H, 7 * H);
+  finishedShift(s, 'u1', 9 * H, 11 * H);
+  // editing the middle shift
+  assert.deepEqual(s.editShift('u1', b.id, { end: 10 * H }, 20 * H), { ok: false, error: ERR.OVERLAP_NEXT, limit: 9 * H, session: b });
+  assert.equal(s.editShift('u1', b.id, { start: 2 * H }, 20 * H).limit, 3 * H);
+  assert.equal(s.editShift('u1', b.id, { start: 3 * H, end: 9 * H }, 20 * H).ok, true); // touching both is fine
+  // the oldest shift has no previous one
+  assert.equal(s.editShift('u1', a.id, { start: 0 }, 20 * H).ok, true);
+  assert.equal(s.editShift('u1', a.id, { end: 4 * H }, 20 * H).error, ERR.OVERLAP_NEXT);
+});
+
+test('editShift: allowed while another shift is open, but not past its start', (t) => {
+  const ts = tempStore();
+  t.after(ts.cleanup);
+  const s = ts.store;
+  const a = finishedShift(s, 'u1', 1 * H, 2 * H);
+  s.clockIn('u1', {}, 3 * H);
+  assert.equal(s.editShift('u1', a.id, { end: 3.5 * H }, 4 * H).error, ERR.OVERLAP_NEXT);
+  assert.equal(s.editShift('u1', a.id, { end: 3 * H }, 4 * H).ok, true);
+  // the open shift itself can't be edited
+  assert.equal(s.editShift('u1', s.getOpenSession('u1').id, { start: 2.5 * H }, 4 * H).error, ERR.NOT_FOUND);
+});
+
+test('editShift single segment: start must stay before the (new) end', (t) => {
   const ts = tempStore();
   t.after(ts.cleanup);
   const s = ts.store;
   const sess = finishedShift(s, 'u1', 8 * H, 10 * H);
-  assert.equal(s.editLastShift('u1', { sessionId: sess.id, start: 10 * H }, 20 * H).error, ERR.START_TOO_LATE);
-  assert.equal(s.editLastShift('u1', { sessionId: sess.id, start: 9 * H, end: 9 * H }, 20 * H).error, ERR.START_TOO_LATE);
-  assert.equal(s.editLastShift('u1', { sessionId: sess.id, end: 8 * H }, 20 * H).error, ERR.END_TOO_EARLY);
-  const ok = s.editLastShift('u1', { sessionId: sess.id, start: 11 * H, end: 12 * H }, 20 * H);
+  assert.equal(s.editShift('u1', sess.id, { start: 10 * H }, 20 * H).error, ERR.START_TOO_LATE);
+  assert.equal(s.editShift('u1', sess.id, { start: 9 * H, end: 9 * H }, 20 * H).error, ERR.START_TOO_LATE);
+  assert.equal(s.editShift('u1', sess.id, { end: 8 * H }, 20 * H).error, ERR.END_TOO_EARLY);
+  const ok = s.editShift('u1', sess.id, { start: 11 * H, end: 12 * H }, 20 * H);
   assert.deepEqual(ok.segments, [{ kind: 'work', start: 11 * H, end: 12 * H }]);
 });
 
-test('editLastShift refuses with an open shift, no shift or a stale id', (t) => {
+test('editShift refuses unknown shifts and other users\' shifts', (t) => {
   const ts = tempStore();
   t.after(ts.cleanup);
   const s = ts.store;
-  assert.equal(s.editLastShift('u1', { start: 1 }, 10).error, ERR.NO_FINISHED);
+  assert.equal(s.editShift('u1', 999, { start: 1 }, 10).error, ERR.NOT_FOUND);
   const a = finishedShift(s, 'u1', 1 * H, 2 * H);
-  s.clockIn('u1', {}, 3 * H);
-  assert.equal(s.editLastShift('u1', { sessionId: a.id, start: 0 }, 4 * H).error, ERR.HAS_OPEN);
-  s.clockOut('u1', 4 * H);
-  assert.equal(s.editLastShift('u1', { sessionId: a.id, start: 0 }, 5 * H).error, ERR.STALE);
-  assert.equal(s.getLastFinishedSession('u1').startedAt, 3 * H);
-  assert.equal(s.getLastFinishedSession('nobody'), null);
+  assert.equal(s.editShift('intruder', a.id, { start: 0 }, 5 * H).error, ERR.NOT_FOUND);
+  assert.equal(s.getSession(a.id).startedAt, 1 * H);
+});
+
+test('listFinishedSessions: newest first, with segments, limited, only finished', (t) => {
+  const ts = tempStore();
+  t.after(ts.cleanup);
+  const s = ts.store;
+  for (let i = 0; i < 30; i++) finishedShift(s, 'u1', i * 10 * H, (i * 10 + 1) * H);
+  finishedShift(s, 'u2', 0, H);
+  s.clockIn('u1', {}, 1000 * H);
+  const list = s.listFinishedSessions('u1');
+  assert.equal(list.length, 25);
+  assert.equal(list[0].session.startedAt, 290 * H);
+  assert.equal(list[24].session.startedAt, 50 * H);
+  assert.deepEqual(list[0].segments, [{ kind: 'work', start: 290 * H, end: 291 * H }]);
+  assert.equal(s.listFinishedSessions('u1', 3).length, 3);
+  assert.deepEqual(s.listFinishedSessions('nobody'), []);
 });
 
 // ---- reminders & migration -------------------------------------------------------

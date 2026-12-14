@@ -19,7 +19,7 @@
 - **Live panel.** `/klok in` posts a panel with your worked time. It updates every minute and has **Pause / End pause / Clock out** buttons.
 - **Safe clock-out.** The *Clock out* button asks for confirmation first, and only the owner of a shift can press its buttons.
 - **Shift summary.** When you clock out, the live panel disappears and is replaced by a summary: date, start–end, time worked, pauses, and a **12-hour timeline** image centred on your shift. Work is green, pauses are red, off-work time is gray.
-- **Forgot to clock in or out?** Give the real time (`/klok out at:17:30`) or fix your last shift afterwards (`/klok edit`). Klok also sends you one private reminder if a shift has been open for unusually long.
+- **Forgot to clock in or out?** Give the real date and time (`/klok out date:Yesterday time:18:30`) or fix a finished shift afterwards (`/klok edit`). Klok also sends you one private reminder if a shift has been open for unusually long.
 - **History and monthly totals.** `/klok history` shows the last 7 days. `/klok month` shows a month by day and by week, with days worked and the average per day.
 - **View a teammate's time.** `/klok month person:@someone month:December` (visible only to you).
 - **Quiet by design.** Public messages are sent as *silent* messages, so nobody gets a sound, push notification or ping.
@@ -30,22 +30,30 @@
 
 | Command | What it does |
 |---|---|
-| `/klok in [at]` | Start a shift and post the live panel. `at:08:30` starts it at that time instead of now |
+| `/klok in [date] [time]` | Start a shift and post the live panel. With `time` (and optionally `date`) it starts then instead of now |
 | `/klok pause` / `/klok unpause` | Start / end a pause (or use the buttons) |
-| `/klok out [at]` | End the shift and post the summary with the timeline. `at:17:30` ends it at that time instead of now |
-| `/klok edit [start] [end]` | Fix the start and/or end of your last finished shift (only you see the result) |
+| `/klok out [date] [time]` | End the shift and post the summary with the timeline. With `time` (and optionally `date`) it ends then instead of now |
+| `/klok edit shift [start] [end]` | Fix the start and/or end of one of your finished shifts (only you see the result) |
 | `/klok status` | Show your current shift (only you see it) |
 | `/klok history [person]` | Last 7 days |
 | `/klok month [person] [month] [year] [share]` | Monthly summary. `share:True` posts it to the channel |
 
-Times are 24-hour local times (`TZ_NAME`): `17:30`, `9:05` and `0905` all work.
+**Dates and times** are local (`TZ_NAME`).
+- `date` suggests today and the previous 7 days ("Today · Mon 14 Dec", "Yesterday · Sun 13 Dec", "Sat 12 Dec", …). You can also type `2026-12-12`, `12.12.`, `12.12.2026`, `today` or `yesterday`. Without a year it means the most recent such date. Leave `date` out for today.
+- `time` is 24-hour: `17:30`, `9:05` and `0905` all work.
+- `date` always needs a `time`.
 
 ### Forgot to clock out?
 
-- **Still clocked in:** `/klok out at:17:30` ends the shift at 17:30 (the most recent 17:30, so after midnight `at:23:00` means yesterday evening). If you were on a pause, the pause ends then too. The time must be after the start of your current work block or pause.
-- **Forgot to clock in:** `/klok in at:08:30` starts the shift at 08:30. It can go back at most 24 hours and can't overlap your previous shift.
-- **Already clocked out at the wrong time:** `/klok edit end:17:30` (or `start:08:00`, or both) fixes your most recent finished shift. Each time is placed within 12 hours of the current value, so night shifts work too. Pauses inside the shift stay as they are. You get the corrected summary privately.
-- **Reminder:** if a shift has been open for longer than `REMIND_AFTER_HOURS` (default 10 h), Klok sends you **one** direct message and shows a warning on the live panel. If your DMs are closed, you only see the warning on the panel.
+- **Still clocked in:** `/klok out time:17:30` ends today's shift at 17:30. For another day add the date, e.g. `/klok out date:Yesterday time:18:30`. If you were on a pause, the pause ends then too. The end must be after the start of your current work block or pause, and not in the future.
+- **Forgot to clock in:** `/klok in time:08:30` starts the shift at 08:30 today (`date:` works here too). It can go back at most 7 days and can't overlap your previous shift.
+- **Forgot a whole shift:** clock in and out with the same date:
+  ```
+  /klok in date:12.12. time:08:00
+  /klok out date:12.12. time:16:00
+  ```
+- **Clocked in or out at the wrong time:** `/klok edit shift:… end:17:30` (or `start:08:00`, or both). Pick the shift from the list, which shows your 25 most recent finished shifts, e.g. "Mon 14 Dec · 08:02–16:14 · 7 h 47 min". `start` is set on the day the shift started and `end` on the day it ended, so night shifts work. Pauses inside the shift stay as they are, and the shift can't overlap the shifts before and after it. You get the corrected summary privately.
+- **Reminder:** if a shift has been open for longer than `REMIND_AFTER_HOURS` (default 10 h), Klok sends you **one** direct message and shows a warning on the live panel. If your DMs are closed, you only see the warning on the panel. Shifts you start further back than that with `/klok in date: time:` don't trigger the DM.
 
 ---
 

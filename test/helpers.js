@@ -129,3 +129,27 @@ export function fakeInteraction({ sub, userId = 'u1', guildId = 'g1', channelId 
   };
   return i;
 }
+
+/** Fake AutocompleteInteraction capturing the choices sent with respond(). */
+export function fakeAutocomplete({ sub, focused, userId = 'u1', guildId = 'g1', channelId = 'c1', commandName = 'klok', respondImpl } = {}) {
+  const i = {
+    responses: [],
+    commandName,
+    user: { id: userId },
+    guildId,
+    channelId,
+    isAutocomplete: () => true,
+    isChatInputCommand: () => false,
+    isButton: () => false,
+    inGuild: () => guildId !== null,
+    options: {
+      getSubcommand: () => sub,
+      getFocused: (full) => (full ? focused : focused.value),
+    },
+    async respond(choices) {
+      if (respondImpl) await respondImpl(choices);
+      i.responses.push(choices);
+    },
+  };
+  return i;
+}

@@ -1,50 +1,68 @@
 // /klok slash command + live-message buttons: definition + handler logic (testable with fake interactions).
 import { AttachmentBuilder, InteractionContextType, MessageFlags, SlashCommandBuilder } from 'discord.js';
 import { ERR } from './store.js';
-import { computeHistory, computeMonth, DAY, latestLocalTime, localParts, nearestLocalTime, parseClockTime } from './session.js';
+import {
+  computeHistory,
+  computeMonth,
+  DAY,
+  dayKey,
+  localDateTime,
+  localParts,
+  parseClockTime,
+  parseDateInput,
+  parseDayKey,
+} from './session.js';
 import {
   BUTTON,
   buildHistoryEmbed,
   buildLivePayload,
   buildMonthEmbed,
+  buildDateChoices,
   buildOutConfirm,
+  buildShiftChoiceName,
   buildSummaryEmbed,
+  filterChoices,
+  formatDayTime,
   formatDuration,
   formatRange,
+  formatShortDay,
   formatTime,
-  formatWhen,
+  isLongShift,
   monthName,
   parseButtonId,
 } from './format.js';
 
 export const COMMAND_NAME = 'klok';
 
+/** Optional `date` (autocomplete) + `time` options of /klok in and /klok out. */
+function addDateTimeOptions(sub, purpose) {
+  return sub
+    .addStringOption((o) =>
+      o.setName('date').setDescription(`${purpose}: day (default today), e.g. Yesterday or 12.12.`).setAutocomplete(true).setMaxLength(30),
+    )
+    .addStringOption((o) => o.setName('time').setDescription(`${purpose}: time, 24-hour HH:MM (e.g. 17:30)`).setMaxLength(10));
+}
+
 export const klokCommand = new SlashCommandBuilder()
   .setName(COMMAND_NAME)
   .setDescription('Klok – work time tracking')
   .setContexts(InteractionContextType.Guild)
   .addSubcommand((s) =>
-    s
-      .setName('in')
-      .setDescription('Start a shift (clock in)')
-      .addStringOption((o) =>
-        o.setName('at').setDescription('Forgot to clock in? When you started, 24-hour HH:MM (e.g. 08:30)').setMaxLength(10),
-      ),
+    addDateTimeOptions(s.setName('in').setDescription('Start a shift (clock in)'), 'Forgot to clock in? When you started'),
   )
   .addSubcommand((s) =>
-    s
-      .setName('out')
-      .setDescription('End your shift (clock out) and show a summary')
-      .addStringOption((o) =>
-        o.setName('at').setDescription('Forgot to clock out? When you stopped, 24-hour HH:MM (e.g. 17:30)').setMaxLength(10),
-      ),
+    addDateTimeOptions(
+      s.setName('out').setDescription('End your shift (clock out) and show a summary'),
+      'Forgot to clock out? When you stopped',
+    ),
   )
   .addSubcommand((s) =>
     s
       .setName('edit')
-      .setDescription('Fix the start and/or end of your last finished shift')
-      .addStringOption((o) => o.setName('start').setDescription('Correct start time, 24-hour HH:MM').setMaxLength(10))
-      .addStringOption((o) => o.setName('end').setDescription('Correct end time, 24-hour HH:MM').setMaxLength(10)),
+      .setDescription('Fix the start and/or end of one of your finished shifts')
+      .addStringOption((o) => o.setName('shift').setDescription('Which shift (pick from the list)').setRequired(true).setAutocomplete(true))
+      .addStringOption((o) => o.setName('start').setDescription('Correct start time on the shift\'s start day, 24-hour HH:MM').setMaxLength(10))
+      .addStringOption((o) => o.setName('end').setDescription('Correct end time on the shift\'s end day, 24-hour HH:MM').setMaxLength(10)),
   )
   .addSubcommand((s) => s.setName('pause').setDescription('Start a pause'))
   .addSubcommand((s) => s.setName('unpause').setDescription('End the pause and get back to work'))
@@ -93,28 +111,30 @@ export const MSG = Object.freeze({
   outCancelled: "👍 All right, you're still clocked in.",
   // retroactive times / edit
   badTime: (value) => `⚠️ ${code(value)} is not a valid time. Use the 24-hour format HH:MM, e.g. \`08:30\` or \`1730\`.`,
-  noSuchTime: (value) => `⚠️ I couldn't find a matching ${code(value)} (clock change?). Please try a different time.`,
-  inTooOld: (at, now, tz) =>
-    `⚠️ The latest ${formatTime(at, tz)} was more than 24 hours ago (${formatWhen(at, now, tz)}). A shift can start at most 24 hours back.`,
-  inOverlap: (at, prevEnd, now, tz) =>
-    `⚠️ Can't start at ${formatWhen(at, now, tz)}: your previous shift ended at ${formatWhen(prevEnd, now, tz)}. Pick a time after that.`,
-  outTooEarly: (at, limit, what, now, tz) =>
-    `⚠️ Can't clock out at ${formatWhen(at, now, tz)}: ${what} at ${formatWhen(limit, now, tz)}. The end has to be later than that. Nothing was changed.`,
-  inFuture: "⚠️ That time is in the future. Nothing was changed.",
-  editNeedsOption: 'Tell me what to fix, e.g. `/klok edit start:08:00`, `/klok edit end:17:30` or both.',
-  editOpenShift: 'You have an open shift. To end it at the right time, use `/klok out at:HH:MM` instead.',
-  editNoShift: "You don't have a finished shift to edit yet.",
-  editNotNear: (field, value, ref, now, tz) =>
-    `⚠️ ${code(value)} isn't within 12 hours of the current ${field} (${formatWhen(ref, now, tz)}). Nothing was changed.`,
-  editStartTooLate: (start, limit, now, tz) =>
-    `⚠️ The start can't be ${formatWhen(start, now, tz)}: it must be before ${formatWhen(limit, now, tz)}, when the first part of the shift ended. Nothing was changed.`,
-  editStartOverlap: (start, prevEnd, now, tz) =>
-    `⚠️ The start can't be ${formatWhen(start, now, tz)}: your previous shift ended at ${formatWhen(prevEnd, now, tz)}. Nothing was changed.`,
-  editEndTooEarly: (end, limit, now, tz) =>
-    `⚠️ The end can't be ${formatWhen(end, now, tz)}: it must be after ${formatWhen(limit, now, tz)}, when the last part of the shift started. Nothing was changed.`,
-  editEndFuture: (end, now, tz) => `⚠️ The end can't be in the future (${formatWhen(end, now, tz)}). Nothing was changed.`,
-  editStale: '⚠️ Your shifts changed in the meantime. Please try again.',
-  edited: (session, tz) => `✏️ Shift corrected: ${formatRange(session.startedAt, session.endedAt, tz)}.`,
+  badDate: (value) =>
+    `⚠️ ${code(value)} is not a date I understand. Pick one from the list, or type e.g. \`12.12.\`, \`2026-12-12\` or \`yesterday\`.`,
+  needTime: 'Add a time too, e.g. `time:16:30`.',
+  noSuchTime: (dayMs, time, tz) =>
+    `⚠️ ${time} doesn't exist on ${formatShortDay(dayMs, tz)} (the clocks jump forward that night). Please pick another time.`,
+  inFuture: (at, tz) => `⚠️ ${formatDayTime(at, tz)} is in the future. Nothing was changed.`,
+  inTooOld: (at, tz) => `⚠️ ${formatDayTime(at, tz)} is too far back. A shift can start at most 7 days back.`,
+  inOverlap: (at, prevEnd, tz) =>
+    `⚠️ Can't start at ${formatDayTime(at, tz)}: your previous shift ended at ${formatDayTime(prevEnd, tz)}. Pick a time after that.`,
+  outTooEarly: (at, limit, what, tz) =>
+    `⚠️ Can't clock out at ${formatDayTime(at, tz)}: ${what} at ${formatDayTime(limit, tz)}. The end has to be later than that. Nothing was changed.`,
+  editNeedsOption: 'Tell me what to fix: add `start:HH:MM`, `end:HH:MM` or both.',
+  editPickShift: (value) => `⚠️ ${code(value)} isn't one of your finished shifts. Pick a shift from the list.`,
+  editStartTooLate: (start, limit, tz) =>
+    `⚠️ The start can't be ${formatDayTime(start, tz)}: it must be before ${formatDayTime(limit, tz)}, when the first part of the shift ended. Nothing was changed.`,
+  editStartOverlap: (start, prevEnd, tz) =>
+    `⚠️ The start can't be ${formatDayTime(start, tz)}: your previous shift ended at ${formatDayTime(prevEnd, tz)}. Nothing was changed.`,
+  editEndTooEarly: (end, limit, tz) =>
+    `⚠️ The end can't be ${formatDayTime(end, tz)}: it must be after ${formatDayTime(limit, tz)}, when the last part of the shift started. Nothing was changed.`,
+  editEndOverlap: (end, nextStart, tz) =>
+    `⚠️ The end can't be ${formatDayTime(end, tz)}: your next shift started at ${formatDayTime(nextStart, tz)}. Nothing was changed.`,
+  editEndFuture: (end, tz) => `⚠️ The end can't be ${formatDayTime(end, tz)}, that's in the future. Nothing was changed.`,
+  edited: (session, tz) =>
+    `✏️ Shift corrected: ${formatShortDay(session.startedAt, tz)} ${formatRange(session.startedAt, session.endedAt, tz)}.`,
 });
 
 /** "1, 2 ,3" → ['1','2','3']; empty/undefined → [] (= everyone allowed). */
@@ -180,26 +200,51 @@ export function createCommandHandler({
     return { embeds: [embed], files };
   }
 
+  /** "today"/"yesterday"/ISO/"12.12." or the exact name of a date suggestion → { year, month, day }. */
+  function resolveDate(text, t) {
+    const parsed = parseDateInput(text, t, tz);
+    if (parsed) return parsed;
+    const typed = String(text).trim().toLowerCase();
+    const choice = buildDateChoices(t, tz).find((c) => c.name.toLowerCase() === typed);
+    return choice ? parseDayKey(choice.value) : null;
+  }
+
+  /**
+   * The `date` + `time` options of /klok in and /klok out.
+   * @returns {{ at: number | null } | { error: string }} at = null → no options → now
+   */
+  function resolveDateTime(interaction, t) {
+    const dateText = interaction.options.getString?.('date') ?? null;
+    const timeText = interaction.options.getString?.('time') ?? null;
+    if (dateText === null && timeText === null) return { at: null };
+    if (timeText === null) return { error: MSG.needTime };
+    const time = parseClockTime(timeText);
+    if (!time) return { error: MSG.badTime(timeText) };
+    const date = dateText === null ? parseDayKey(dayKey(t, tz)) : resolveDate(dateText, t);
+    if (!date) return { error: MSG.badDate(dateText) };
+    const at = localDateTime(date, time, tz);
+    if (at === null) return { error: MSG.noSuchTime(localDateTime(date, { hour: 12, minute: 0 }, tz), timeText.trim(), tz) };
+    if (at > t) return { error: MSG.inFuture(at, tz) };
+    return { at };
+  }
+
   const commands = {
     async in(interaction) {
       const t = now();
-      const atText = interaction.options.getString?.('at') ?? null;
-      let at = null;
-      if (atText !== null) {
-        const open = store.getOpenSession(interaction.user.id);
-        if (open) return interaction.reply(ephemeral(MSG.alreadyIn(open.startedAt, tz)));
-        const parsed = parseClockTime(atText);
-        if (!parsed) return interaction.reply(ephemeral(MSG.badTime(atText)));
-        at = latestLocalTime(parsed, t, tz);
-        if (at === null) return interaction.reply(ephemeral(MSG.noSuchTime(atText)));
-      }
+      const open = store.getOpenSession(interaction.user.id);
+      if (open) return interaction.reply(ephemeral(MSG.alreadyIn(open.startedAt, tz)));
+      const when = resolveDateTime(interaction, t);
+      if (when.error) return interaction.reply(ephemeral(when.error));
+      const { at } = when;
       const res = store.clockIn(interaction.user.id, { guildId: interaction.guildId, channelId: interaction.channelId, at }, t);
       if (!res.ok) {
         if (res.error === ERR.ALREADY_IN) return interaction.reply(ephemeral(MSG.alreadyIn(res.session.startedAt, tz)));
-        if (res.error === ERR.TOO_OLD) return interaction.reply(ephemeral(MSG.inTooOld(at, t, tz)));
-        if (res.error === ERR.OVERLAP) return interaction.reply(ephemeral(MSG.inOverlap(at, res.limit, t, tz)));
-        return interaction.reply(ephemeral(MSG.inFuture));
+        if (res.error === ERR.TOO_OLD) return interaction.reply(ephemeral(MSG.inTooOld(at, tz)));
+        if (res.error === ERR.OVERLAP) return interaction.reply(ephemeral(MSG.inOverlap(at, res.limit, tz)));
+        return interaction.reply(ephemeral(MSG.inFuture(at, tz)));
       }
+      // Backdated beyond the reminder threshold: the user is obviously aware – don't DM "still working?".
+      if (at !== null && isLongShift(res.session, t, remindAfterMs)) store.markReminded(res.session.id, t);
       const session = res.session;
       let response;
       try {
@@ -251,23 +296,18 @@ export function createCommandHandler({
 
     async out(interaction) {
       const t = now();
-      const atText = interaction.options.getString?.('at') ?? null;
-      let at = null;
-      if (atText !== null) {
-        if (!store.getOpenSession(interaction.user.id)) return interaction.reply(ephemeral(MSG.notIn));
-        const parsed = parseClockTime(atText);
-        if (!parsed) return interaction.reply(ephemeral(MSG.badTime(atText)));
-        at = latestLocalTime(parsed, t, tz);
-        if (at === null) return interaction.reply(ephemeral(MSG.noSuchTime(atText)));
-      }
+      if (!store.getOpenSession(interaction.user.id)) return interaction.reply(ephemeral(MSG.notIn));
+      const when = resolveDateTime(interaction, t);
+      if (when.error) return interaction.reply(ephemeral(when.error));
+      const { at } = when;
       const res = store.clockOut(interaction.user.id, t, { at });
       if (!res.ok) {
         if (res.error === ERR.NOT_IN) return interaction.reply(ephemeral(MSG.notIn));
         if (res.error === ERR.BEFORE_SEGMENT) {
           const what = res.kind === 'pause' ? 'your pause started' : res.isFirst ? 'your shift started' : 'you got back to work';
-          return interaction.reply(ephemeral(MSG.outTooEarly(at, res.limit, what, t, tz)));
+          return interaction.reply(ephemeral(MSG.outTooEarly(at, res.limit, what, tz)));
         }
-        return interaction.reply(ephemeral(MSG.inFuture));
+        return interaction.reply(ephemeral(MSG.inFuture(at, tz)));
       }
       const { session, segments } = res;
       const liveDone = live.update(session.id); // finished → deletes the live message; never rejects
@@ -278,39 +318,42 @@ export function createCommandHandler({
 
     async edit(interaction) {
       const t = now();
+      const userId = interaction.user.id;
+      const shiftText = interaction.options.getString?.('shift') ?? '';
       const startText = interaction.options.getString?.('start') ?? null;
       const endText = interaction.options.getString?.('end') ?? null;
+      const id = /^\d+$/.test(String(shiftText).trim()) ? Number(shiftText) : null;
+      const session = id === null ? null : store.getSession(id);
+      if (!session || session.userId !== userId || session.status !== 'done') {
+        return interaction.reply(ephemeral(MSG.editPickShift(shiftText)));
+      }
       if (startText === null && endText === null) return interaction.reply(ephemeral(MSG.editNeedsOption));
-      const startParsed = startText === null ? null : parseClockTime(startText);
-      if (startText !== null && !startParsed) return interaction.reply(ephemeral(MSG.badTime(startText)));
-      const endParsed = endText === null ? null : parseClockTime(endText);
-      if (endText !== null && !endParsed) return interaction.reply(ephemeral(MSG.badTime(endText)));
-      if (store.getOpenSession(interaction.user.id)) return interaction.reply(ephemeral(MSG.editOpenShift));
-      const last = store.getLastFinishedSession(interaction.user.id);
-      if (!last) return interaction.reply(ephemeral(MSG.editNoShift));
+      const startTime = startText === null ? null : parseClockTime(startText);
+      if (startText !== null && !startTime) return interaction.reply(ephemeral(MSG.badTime(startText)));
+      const endTime = endText === null ? null : parseClockTime(endText);
+      if (endText !== null && !endTime) return interaction.reply(ephemeral(MSG.badTime(endText)));
 
-      // Each typed time means the occurrence closest to the current value (within ±12 h).
+      // start applies to the shift's start day, end to its end day (local time).
       let start = null;
       let end = null;
-      if (startParsed) {
-        start = nearestLocalTime(startParsed, last.startedAt, tz);
-        if (start === null) return interaction.reply(ephemeral(MSG.editNotNear('start', startText, last.startedAt, t, tz)));
+      if (startTime) {
+        start = localDateTime(parseDayKey(dayKey(session.startedAt, tz)), startTime, tz);
+        if (start === null) return interaction.reply(ephemeral(MSG.noSuchTime(session.startedAt, startText.trim(), tz)));
       }
-      if (endParsed) {
-        end = nearestLocalTime(endParsed, last.endedAt, tz);
-        if (end === null) return interaction.reply(ephemeral(MSG.editNotNear('end', endText, last.endedAt, t, tz)));
+      if (endTime) {
+        end = localDateTime(parseDayKey(dayKey(session.endedAt, tz)), endTime, tz);
+        if (end === null) return interaction.reply(ephemeral(MSG.noSuchTime(session.endedAt, endText.trim(), tz)));
       }
 
-      const res = store.editLastShift(interaction.user.id, { sessionId: last.id, start, end }, t);
+      const res = store.editShift(userId, session.id, { start, end }, t);
       if (!res.ok) {
         const text = {
-          [ERR.HAS_OPEN]: () => MSG.editOpenShift,
-          [ERR.NO_FINISHED]: () => MSG.editNoShift,
-          [ERR.STALE]: () => MSG.editStale,
-          [ERR.START_TOO_LATE]: () => MSG.editStartTooLate(start, res.limit, t, tz),
-          [ERR.OVERLAP]: () => MSG.editStartOverlap(start, res.limit, t, tz),
-          [ERR.IN_FUTURE]: () => MSG.editEndFuture(end, t, tz),
-          [ERR.END_TOO_EARLY]: () => MSG.editEndTooEarly(end, res.limit, t, tz),
+          [ERR.NOT_FOUND]: () => MSG.editPickShift(shiftText),
+          [ERR.START_TOO_LATE]: () => MSG.editStartTooLate(start, res.limit, tz),
+          [ERR.OVERLAP]: () => MSG.editStartOverlap(start, res.limit, tz),
+          [ERR.IN_FUTURE]: () => MSG.editEndFuture(end, tz),
+          [ERR.END_TOO_EARLY]: () => MSG.editEndTooEarly(end, res.limit, tz),
+          [ERR.OVERLAP_NEXT]: () => MSG.editEndOverlap(end, res.limit, tz),
         }[res.error];
         return interaction.reply(ephemeral(text ? text() : MSG.error));
       }
@@ -404,8 +447,48 @@ export function createCommandHandler({
     }
   }
 
+  /** Autocomplete choices for the focused option. */
+  function autocompleteChoices(sub, focused, userId) {
+    if (focused.name === 'date' && (sub === 'in' || sub === 'out')) {
+      return filterChoices(buildDateChoices(now(), tz), focused.value);
+    }
+    if (focused.name === 'shift' && sub === 'edit') {
+      const choices = store
+        .listFinishedSessions(userId, 25)
+        .map(({ session, segments }) => ({ name: buildShiftChoiceName(session, segments, tz), value: String(session.id) }));
+      return filterChoices(choices, focused.value);
+    }
+    return [];
+  }
+
+  /** Autocomplete for /klok (same channel and user gates as the commands). Never rejects. */
+  async function handleAutocomplete(interaction) {
+    let choices = [];
+    try {
+      const gated =
+        !interaction.inGuild() ||
+        (allowedChannels.size > 0 && !allowedChannels.has(interaction.channelId)) ||
+        (allowed.size > 0 && !allowed.has(interaction.user.id));
+      if (!gated) {
+        choices = autocompleteChoices(interaction.options.getSubcommand(), interaction.options.getFocused(true), interaction.user.id);
+      }
+    } catch (err) {
+      logger.error(`[klok] Autocomplete failed (${interaction.user?.id}):`, err);
+      choices = [];
+    }
+    try {
+      await interaction.respond(choices);
+    } catch (err) {
+      logger.warn('[klok] Sending autocomplete choices failed:', err?.message ?? err);
+    }
+  }
+
   /** Entry point for every interaction. Never rejects. */
   return async function handleInteraction(interaction) {
+    if (interaction?.isAutocomplete?.()) {
+      if (interaction.commandName === COMMAND_NAME) await handleAutocomplete(interaction);
+      return;
+    }
     const isCommand = interaction?.isChatInputCommand?.() && interaction.commandName === COMMAND_NAME;
     const button = interaction?.isButton?.() ? parseButtonId(interaction.customId) : null;
     if (!isCommand && !button) return;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   MINUTE, HOUR, computeTotals, workBetween, startOfLocalDay, startOfNextLocalDay,
   dayKey, lastLocalDays, computeHistory, tzOffset,
-  parseClockTime, wallClockInstants, localTimeOccurrences, latestLocalTime, nearestLocalTime,
+  parseClockTime, wallClockInstants, parseDateInput, parseDayKey, localDateTime,
 } from '../src/session.js';
 
 const TZ = 'Europe/Bratislava';
@@ -158,33 +158,36 @@ test('wallClockInstants: normal day, spring gap, fall overlap', () => {
   assert.deepEqual(wallClockInstants(2026, 10, 25, 2, 30, TZ), [at('2026-10-25T00:30:00Z'), at('2026-10-25T01:30:00Z')]);
 });
 
-test('localTimeOccurrences lists every day in range', () => {
-  const list = localTimeOccurrences(9, 0, at('2026-12-13T00:00:00Z'), at('2026-12-15T12:00:00Z'), TZ);
-  assert.deepEqual(list, [at('2026-12-13T08:00:00Z'), at('2026-12-14T08:00:00Z'), at('2026-12-15T08:00:00Z')]);
+test('parseDateInput: ISO, dotted, today/yesterday; missing year = most recent past date', () => {
+  const now = at('2026-12-14T10:00:00Z'); // Mon 14 Dec 2026
+  const d = (y, m, dd) => ({ year: y, month: m, day: dd });
+  assert.deepEqual(parseDateInput('2026-12-12', now, TZ), d(2026, 12, 12));
+  assert.deepEqual(parseDateInput('12.12.', now, TZ), d(2026, 12, 12));
+  assert.deepEqual(parseDateInput('12.12', now, TZ), d(2026, 12, 12));
+  assert.deepEqual(parseDateInput('12.12.2026', now, TZ), d(2026, 12, 12));
+  assert.deepEqual(parseDateInput('12. 12. 2026', now, TZ), d(2026, 12, 12));
+  assert.deepEqual(parseDateInput('1.3.', now, TZ), d(2026, 3, 1));
+  assert.deepEqual(parseDateInput(' Today ', now, TZ), d(2026, 12, 14));
+  assert.deepEqual(parseDateInput('YESTERDAY', now, TZ), d(2026, 12, 13));
+  assert.deepEqual(parseDateInput('14.12.', now, TZ), d(2026, 12, 14)); // today is not the future
+  assert.deepEqual(parseDateInput('15.12.', now, TZ), d(2025, 12, 15)); // future this year → last year
+  // on 2 January, "31.12." is the day before yesterday
+  assert.deepEqual(parseDateInput('31.12.', at('2027-01-02T10:00:00Z'), TZ), d(2026, 12, 31));
+  // yesterday across the local midnight (00:30 local on the 15th)
+  assert.deepEqual(parseDateInput('yesterday', at('2026-12-14T23:30:00Z'), TZ), d(2026, 12, 14));
+  for (const bad of ['', null, '31.2.', '32.1.', '12/12', '2026-13-01', '12.12.26', 'tomorrow', 'Mon', '1.1.1999']) {
+    assert.equal(parseDateInput(bad, now, TZ), null, String(bad));
+  }
+  assert.deepEqual(parseDateInput('29.2.2028', now, TZ), d(2028, 2, 29));
 });
 
-test('latestLocalTime: latest occurrence <= now', () => {
-  const now = at('2026-12-14T16:00:30Z'); // 17:00:30 local
-  assert.equal(latestLocalTime({ hour: 16, minute: 30 }, now, TZ), at('2026-12-14T15:30:00Z'));
-  assert.equal(latestLocalTime({ hour: 17, minute: 0 }, now, TZ), at('2026-12-14T16:00:00Z')); // this minute
-  assert.equal(latestLocalTime({ hour: 17, minute: 1 }, now, TZ), at('2026-12-13T16:01:00Z')); // yesterday
-  assert.equal(latestLocalTime({ hour: 23, minute: 0 }, now, TZ), at('2026-12-13T22:00:00Z'));
-  // after midnight, "23:00" is yesterday evening
-  assert.equal(latestLocalTime({ hour: 23, minute: 0 }, at('2026-12-15T00:30:00Z'), TZ), at('2026-12-14T22:00:00Z'));
-  // DST: day after spring-forward, 02:30 of that morning didn't exist → previous day's
-  assert.equal(latestLocalTime({ hour: 2, minute: 30 }, at('2026-03-29T05:00:00Z'), TZ), at('2026-03-28T01:30:00Z'));
-  // DST: fall back, 02:30 twice → the later one
-  assert.equal(latestLocalTime({ hour: 2, minute: 30 }, at('2026-10-25T05:00:00Z'), TZ), at('2026-10-25T01:30:00Z'));
+test('parseDayKey', () => {
+  assert.deepEqual(parseDayKey('2026-03-09'), { year: 2026, month: 3, day: 9 });
 });
 
-test('nearestLocalTime: closest occurrence within ±12 h', () => {
-  const ref = at('2026-12-14T16:00:00Z'); // 17:00 local
-  assert.equal(nearestLocalTime({ hour: 17, minute: 30 }, ref, TZ), at('2026-12-14T16:30:00Z'));
-  assert.equal(nearestLocalTime({ hour: 1, minute: 0 }, ref, TZ), at('2026-12-15T00:00:00Z')); // past midnight
-  assert.equal(nearestLocalTime({ hour: 8, minute: 0 }, ref, TZ), at('2026-12-14T07:00:00Z'));
-  // exactly 12 h either way → the earlier one
-  assert.equal(nearestLocalTime({ hour: 5, minute: 0 }, ref, TZ), at('2026-12-14T04:00:00Z'));
-  // night shift started 22:00, user types 23:15 → same evening
-  assert.equal(nearestLocalTime({ hour: 23, minute: 15 }, at('2026-12-13T21:00:00Z'), TZ), at('2026-12-13T22:15:00Z'));
-  assert.equal(nearestLocalTime({ hour: 2, minute: 30 }, at('2026-03-29T01:00:00Z'), TZ, 30 * MINUTE), null); // gap
+test('localDateTime: explicit date + time, DST gap → null, overlap → earlier', () => {
+  assert.equal(localDateTime({ year: 2026, month: 12, day: 12 }, { hour: 8, minute: 0 }, TZ), at('2026-12-12T07:00:00Z'));
+  assert.equal(localDateTime({ year: 2026, month: 7, day: 1 }, { hour: 23, minute: 59 }, TZ), at('2026-07-01T21:59:00Z'));
+  assert.equal(localDateTime({ year: 2026, month: 3, day: 29 }, { hour: 2, minute: 30 }, TZ), null);
+  assert.equal(localDateTime({ year: 2026, month: 10, day: 25 }, { hour: 2, minute: 30 }, TZ), at('2026-10-25T00:30:00Z'));
 });

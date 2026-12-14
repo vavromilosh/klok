@@ -4,7 +4,7 @@ import { MessageFlags } from 'discord.js';
 import { createCommandHandler, parseAllowedUserIds, MSG, commandsJson } from '../src/commands.js';
 import { createLiveUpdater } from '../src/live.js';
 import { MINUTE, HOUR } from '../src/session.js';
-import { tempStore, fakeClient, fakeInteraction, silentLogger } from './helpers.js';
+import { tempStore, fakeClient, fakeInteraction, fakeAutocomplete, silentLogger } from './helpers.js';
 
 const TZ = 'Europe/Bratislava';
 const T0 = Date.parse('2026-12-14T07:00:00Z'); // 08:00 local
@@ -48,9 +48,10 @@ test('command definition has the 8 subcommands, guild only', () => {
   assert.equal(cmd.name, 'klok');
   assert.deepEqual(cmd.options.map((o) => o.name), ['in', 'out', 'edit', 'pause', 'unpause', 'status', 'history', 'month']);
   const opt = (sub) => cmd.options.find((o) => o.name === sub).options ?? [];
-  assert.deepEqual(opt('in').map((o) => [o.name, o.type, o.required ?? false]), [['at', 3, false]]);
-  assert.deepEqual(opt('out').map((o) => [o.name, o.type, o.required ?? false]), [['at', 3, false]]);
-  assert.deepEqual(opt('edit').map((o) => [o.name, o.type, o.required ?? false]), [['start', 3, false], ['end', 3, false]]);
+  const shape = (sub) => opt(sub).map((o) => [o.name, o.type, o.required ?? false, o.autocomplete ?? false]);
+  assert.deepEqual(shape('in'), [['date', 3, false, true], ['time', 3, false, false]]);
+  assert.deepEqual(shape('out'), [['date', 3, false, true], ['time', 3, false, false]]);
+  assert.deepEqual(shape('edit'), [['shift', 3, true, true], ['start', 3, false, false], ['end', 3, false, false]]);
   assert.deepEqual(opt('pause'), []);
   assert.deepEqual(cmd.contexts, [0]);
   const month = cmd.options.find((o) => o.name === 'month');
@@ -410,62 +411,118 @@ test('others can view my month/history but cannot track', async (t) => {
   assert.equal(denied.content, MSG.notAllowed);
 });
 
-// ---- forgotten clock-in / clock-out ---------------------------------------------------
+// ---- forgotten clock-in / clock-out: date + time ----------------------------------------
 const fieldsOf = (embed) => Object.fromEntries(embed.toJSON().fields.map((x) => [x.name, x.value]));
+const startedField = (r) => r.embeds[0].toJSON().fields.find((f) => f.name === 'Started').value;
 
-test('/klok in at:HH:MM starts the shift in the past (public, silent)', async (t) => {
+test('/klok in time:HH:MM (no date) starts today at that time, public and silent', async (t) => {
   const ctx = setup(t);
   ctx.advance(15 * MINUTE); // 08:15
-  const r = replyOf(await ctx.run('in', { options: { at: '7:30' } }));
+  const r = replyOf(await ctx.run('in', { options: { time: '7:30' } }));
   assert.ok(!isEphemeral(r));
   assert.equal(r.flags, MessageFlags.SuppressNotifications);
   assert.deepEqual(r.allowedMentions, { parse: [] });
-  const e = r.embeds[0].toJSON();
-  assert.equal(e.fields.find((f) => f.name === 'Started').value, '07:30');
-  assert.match(e.description, /## ⏱️ 45 min/);
+  assert.equal(startedField(r), '07:30');
+  assert.match(r.embeds[0].toJSON().description, /## ⏱️ 45 min/);
   const s = ctx.store.getOpenSession('u1');
   assert.equal(s.startedAt, T0 - 30 * MINUTE);
   assert.equal(s.messageId, 'm1');
 });
 
-test('/klok in at: a time later than now means yesterday', async (t) => {
+test('/klok in date + time: explicit day, panel shows the date when not today', async (t) => {
   const ctx = setup(t);
-  const r = replyOf(await ctx.run('in', { options: { at: '0830' } }));
-  assert.equal(r.embeds[0].toJSON().fields.find((f) => f.name === 'Started').value, 'Sun 13 Dec 08:30');
-  assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 - 23.5 * HOUR);
+  const r = replyOf(await ctx.run('in', { options: { date: 'Yesterday', time: '2200' } }));
+  assert.equal(startedField(r), 'Sun 13 Dec 22:00');
+  assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 - 10 * HOUR);
 });
 
-test('/klok in at: invalid time, overlap and already-in are refused ephemerally', async (t) => {
+test('/klok in accepts the autocomplete value, dotted dates and suggestion names', async (t) => {
   const ctx = setup(t);
-  let r = replyOf(await ctx.run('in', { options: { at: '7.30' } }));
-  assert.ok(isEphemeral(r));
-  assert.equal(r.content, MSG.badTime('7.30'));
-  assert.equal(ctx.store.getOpenSession('u1'), null);
+  const cases = [
+    ['2026-12-12', T0 - 2 * DAY_MS],
+    ['12.12.', T0 - 2 * DAY_MS],
+    ['12. 12. 2026', T0 - 2 * DAY_MS],
+    ['Sat 12 Dec', T0 - 2 * DAY_MS],
+    ['Today · Mon 14 Dec', T0 - HOUR],
+  ];
+  // the oldest day offered in the list works even earlier in the day than "now" (08:00)
+  await ctx.run('in', { options: { date: '2026-12-07', time: '06:00' } });
+  assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 - 7 * DAY_MS - 2 * HOUR);
+  ctx.store.deleteSession(ctx.store.getOpenSession('u1').id);
+  for (const [date, expected] of cases) {
+    await ctx.run('in', { options: { date, time: date.startsWith('Today') ? '07:00' : '08:00' } });
+    assert.equal(ctx.store.getOpenSession('u1').startedAt, expected, date);
+    ctx.store.deleteSession(ctx.store.getOpenSession('u1').id);
+  }
+});
 
+test('/klok in date/time errors are explicit and change nothing', async (t) => {
+  const ctx = setup(t);
+  const msg = async (options) => {
+    const r = replyOf(await ctx.run('in', { options }));
+    assert.ok(isEphemeral(r));
+    return r.content;
+  };
+  assert.equal(await msg({ date: 'yesterday' }), MSG.needTime);
+  assert.equal(await msg({ date: 'someday', time: '08:00' }), MSG.badDate('someday'));
+  assert.equal(await msg({ time: '7.30' }), MSG.badTime('7.30'));
+  assert.equal(await msg({ time: '09:00' }), '⚠️ Mon 14 Dec 09:00 is in the future. Nothing was changed.');
+  assert.equal(await msg({ date: '2026-12-05', time: '08:00' }), '⚠️ Sat 5 Dec 08:00 is too far back. A shift can start at most 7 days back.');
+  assert.match(await msg({ date: '29.3.', time: '02:30' }), /02:30 doesn't exist on Sun 29 Mar/);
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+  // exactly within 7 days is fine
+  await ctx.run('in', { options: { date: '7.12.', time: '08:00' } });
+  assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 - 7 * DAY_MS);
+});
+
+test('/klok in date + time: no overlap with the previous shift; already-in wins', async (t) => {
+  const ctx = setup(t);
   await ctx.run('in');
   ctx.advance(2 * HOUR);
   await ctx.run('out'); // 08:00–10:00
   ctx.advance(HOUR); // 11:00
-  r = replyOf(await ctx.run('in', { options: { at: '09:30' } }));
-  assert.ok(isEphemeral(r));
-  assert.equal(r.content, MSG.inOverlap(T0 + 1.5 * HOUR, T0 + 2 * HOUR, ctx.now, TZ));
-  assert.match(r.content, /previous shift ended at 10:00/);
+  const r = replyOf(await ctx.run('in', { options: { time: '09:30' } }));
+  assert.equal(r.content, '⚠️ Can\'t start at Mon 14 Dec 09:30: your previous shift ended at Mon 14 Dec 10:00. Pick a time after that.');
   assert.equal(ctx.store.getOpenSession('u1'), null);
-
-  await ctx.run('in', { options: { at: '10:00' } });
+  await ctx.run('in', { options: { time: '10:00' } });
   assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 + 2 * HOUR);
-  r = replyOf(await ctx.run('in', { options: { at: '10:30' } }));
-  assert.equal(r.content, MSG.alreadyIn(T0 + 2 * HOUR, TZ));
+  assert.equal(replyOf(await ctx.run('in', { options: { time: 'bad' } })).content, MSG.alreadyIn(T0 + 2 * HOUR, TZ));
 });
 
-test('/klok out at:HH:MM while paused ends shift and pause at that time', async (t) => {
+test('a whole forgotten shift: /klok in date:12.12. time:08:00 + /klok out date:12.12. time:16:00', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in', { options: { date: '12.12.', time: '08:00' } });
+  const r = replyOf(await ctx.run('out', { options: { date: '12.12.', time: '16:00' } }));
+  assert.equal(r.flags, MessageFlags.SuppressNotifications);
+  const e = r.embeds[0].toJSON();
+  assert.match(e.description, /Saturday 12 December 2026/);
+  assert.equal(fieldsOf(r.embeds[0])['Time'], '08:00 – 16:00');
+  assert.equal(fieldsOf(r.embeds[0])['Worked'], '8 h');
+  assert.equal(ctx.store.getSession(1).endedAt, T0 - 2 * DAY_MS + 8 * HOUR);
+});
+
+test('/klok in backdated past the reminder threshold does not trigger the DM', async (t) => {
+  const ctx = setup(t, { remindAfterMs: 10 * HOUR });
+  await ctx.run('in', { options: { date: '12.12.', time: '08:00' } });
+  const s = ctx.store.getOpenSession('u1');
+  assert.equal(s.remindedAt, T0);
+  await ctx.live.tick();
+  assert.equal(ctx.client.dms.length, 0);
+  // a short backdate keeps the reminder armed
+  await ctx.run('out'); // ends 08:00
+  ctx.advance(2 * HOUR); // 10:00
+  await ctx.run('in', { options: { time: '09:00' }, messageId: 'm2' });
+  assert.equal(ctx.store.getOpenSession('u1').startedAt, T0 + HOUR);
+  assert.equal(ctx.store.getOpenSession('u1').remindedAt, null);
+});
+
+test('/klok out time:HH:MM while paused ends shift and pause at that time', async (t) => {
   const ctx = setup(t);
   await ctx.run('in'); // 08:00
   ctx.advance(3 * HOUR);
   await ctx.run('pause'); // 11:00
   ctx.advance(7 * HOUR); // 18:00, forgot to clock out
-  const i = await ctx.run('out', { options: { at: '12:00' } });
-  const r = replyOf(i);
+  const r = replyOf(await ctx.run('out', { options: { time: '12:00' } }));
   assert.equal(r.flags, MessageFlags.SuppressNotifications);
   assert.deepEqual(r.allowedMentions, { parse: [] });
   const f = fieldsOf(r.embeds[0]);
@@ -481,38 +538,54 @@ test('/klok out at:HH:MM while paused ends shift and pause at that time', async 
   assert.equal(ctx.store.getOpenSession('u1'), null);
 });
 
-test('/klok out at: too early → ephemeral error, nothing changes', async (t) => {
+test('/klok out date + time on another day (overnight shift forgotten)', async (t) => {
   const ctx = setup(t);
+  ctx.advance(-10 * HOUR); // Sun 22:00
+  await ctx.run('in');
+  ctx.advance(12 * HOUR); // Mon 10:00
+  const r = replyOf(await ctx.run('out', { options: { date: 'yesterday', time: '23:30' } }));
+  assert.equal(fieldsOf(r.embeds[0])['Time'], '22:00 – 23:30');
+  assert.match(r.embeds[0].toJSON().description, /Sunday 13 December 2026/);
+});
+
+test('/klok out date/time errors: explicit date+time, nothing changes', async (t) => {
+  const ctx = setup(t);
+  assert.equal(replyOf(await ctx.run('out', { options: { time: '07:00' } })).content, MSG.notIn);
   await ctx.run('in'); // 08:00
   ctx.advance(3 * HOUR);
   await ctx.run('pause'); // 11:00
-  ctx.advance(HOUR);
-  let r = replyOf(await ctx.run('out', { options: { at: '10:30' } }));
-  assert.ok(isEphemeral(r));
-  assert.match(r.content, /Can't clock out at 10:30: your pause started at 11:00/);
-  assert.equal(ctx.store.getOpenSession('u1').status, 'paused');
-  assert.equal(ctx.client.deletes.length, 0);
-  ctx.advance(-1 * HOUR);
+  ctx.advance(HOUR); // 12:00
+  const msg = async (options) => {
+    const r = replyOf(await ctx.run('out', { options }));
+    assert.ok(isEphemeral(r));
+    return r.content;
+  };
+  assert.equal(
+    await msg({ time: '10:30' }),
+    "⚠️ Can't clock out at Mon 14 Dec 10:30: your pause started at Mon 14 Dec 11:00. The end has to be later than that. Nothing was changed.",
+  );
+  assert.match(await msg({ date: 'yesterday', time: '18:00' }), /Can't clock out at Sun 13 Dec 18:00: your pause started at Mon 14 Dec 11:00/);
+  assert.equal(await msg({ time: '12:30' }), '⚠️ Mon 14 Dec 12:30 is in the future. Nothing was changed.');
+  assert.equal(await msg({ date: 'today' }), MSG.needTime);
+  assert.equal(await msg({ time: 'abc' }), MSG.badTime('abc'));
+  ctx.advance(-HOUR);
   await ctx.run('unpause'); // 11:00
-  r = replyOf(await ctx.run('out', { options: { at: '11:00' } }));
-  assert.match(r.content, /you got back to work at 11:00/);
-  r = replyOf(await ctx.run('out', { options: { at: 'abc' } }));
-  assert.equal(r.content, MSG.badTime('abc'));
-  assert.ok(ctx.store.getOpenSession('u1'));
+  assert.match(await msg({ time: '11:00' }), /you got back to work at Mon 14 Dec 11:00/);
+  assert.equal(ctx.store.getOpenSession('u1').status, 'active');
+  assert.equal(ctx.client.deletes.length, 0);
 });
 
-test('/klok out at: the time is before the shift started', async (t) => {
+test('/klok out time before the shift started names the shift start', async (t) => {
   const ctx = setup(t);
   await ctx.run('in'); // 08:00
   ctx.advance(HOUR);
-  const r = replyOf(await ctx.run('out', { options: { at: '07:59' } }));
-  assert.match(r.content, /Can't clock out at 07:59: your shift started at 08:00/);
-  assert.equal(replyOf(await ctx.run('out', { userId: 'u2', options: { at: '07:59' } })).content, MSG.notIn);
+  const r = replyOf(await ctx.run('out', { options: { time: '07:59' } }));
+  assert.match(r.content, /Can't clock out at Mon 14 Dec 07:59: your shift started at Mon 14 Dec 08:00/);
 });
 
 // ---- /klok edit ------------------------------------------------------------------
-async function workedShift(ctx, hours, { pauseAfter } = {}) {
-  await ctx.run('in');
+async function workedShift(ctx, hours, { pauseAfter, messageId } = {}) {
+  await ctx.run('in', { messageId });
   if (pauseAfter) {
     ctx.advance(pauseAfter * HOUR);
     await ctx.run('pause');
@@ -523,14 +596,13 @@ async function workedShift(ctx, hours, { pauseAfter } = {}) {
   await ctx.run('out');
 }
 
-test('/klok edit start and end: ephemeral corrected summary with timeline', async (t) => {
+test('/klok edit shift + start + end: ephemeral corrected summary with date and timeline', async (t) => {
   const ctx = setup(t);
   await workedShift(ctx, 9, { pauseAfter: 4 }); // 08:00–17:00, pause 12–13
   ctx.advance(3 * HOUR); // 20:00
-  const i = await ctx.run('edit', { options: { start: '7:45', end: '16:30' } });
-  const r = replyOf(i);
+  const r = replyOf(await ctx.run('edit', { options: { shift: '1', start: '7:45', end: '16:30' } }));
   assert.ok(isEphemeral(r));
-  assert.equal(r.content, '✏️ Shift corrected: 07:45 – 16:30.');
+  assert.equal(r.content, '✏️ Shift corrected: Mon 14 Dec 07:45 – 16:30.');
   const f = fieldsOf(r.embeds[0]);
   assert.equal(f['Time'], '07:45 – 16:30');
   assert.equal(f['Worked'], '7 h 45 min');
@@ -541,55 +613,131 @@ test('/klok edit start and end: ephemeral corrected summary with timeline', asyn
     { kind: 'pause', start: T0 + 4 * HOUR, end: T0 + 5 * HOUR },
     { kind: 'work', start: T0 + 5 * HOUR, end: T0 + 8.5 * HOUR },
   ]);
-  const s = ctx.store.getSession(1);
-  assert.equal(s.startedAt, T0 - 15 * MINUTE);
-  assert.equal(s.endedAt, T0 + 8.5 * HOUR);
-  // only one side
-  const r2 = replyOf(await ctx.run('edit', { options: { end: '1700' } }));
+  const r2 = replyOf(await ctx.run('edit', { options: { shift: '1', end: '1700' } }));
   assert.equal(fieldsOf(r2.embeds[0])['Time'], '07:45 – 17:00');
 });
 
-test('/klok edit: overnight shift resolves each time near its current value', async (t) => {
+test('/klok edit overnight: start on the start day, end on the end day', async (t) => {
   const ctx = setup(t);
   ctx.advance(-10 * HOUR); // Sun 22:00
   await ctx.run('in');
   ctx.advance(8 * HOUR); // Mon 06:00
   await ctx.run('out');
   ctx.advance(4 * HOUR); // Mon 10:00
-  const r = replyOf(await ctx.run('edit', { options: { start: '21:30', end: '07:00' } }));
-  assert.equal(fieldsOf(r.embeds[0])['Time'], '21:30 – Mon 14 Dec 07:00');
+  const r = replyOf(await ctx.run('edit', { options: { shift: '1', start: '21:30', end: '07:00' } }));
+  assert.equal(r.content, '✏️ Shift corrected: Sun 13 Dec 21:30 – Mon 14 Dec 07:00.');
   assert.equal(ctx.store.getSession(1).startedAt, T0 - 10.5 * HOUR);
   assert.equal(ctx.store.getSession(1).endedAt, T0 - HOUR);
+  const r2 = replyOf(await ctx.run('edit', { options: { shift: '1', end: '23:00' } })); // Mon 23:00 → future
+  assert.equal(r2.content, "⚠️ The end can't be Mon 14 Dec 23:00, that's in the future. Nothing was changed.");
+});
+
+test('/klok edit an older shift: bounded by its neighbours, allowed while clocked in', async (t) => {
+  const ctx = setup(t);
+  await workedShift(ctx, 2); // #1 08:00–10:00
+  ctx.advance(HOUR);
+  await workedShift(ctx, 2, { messageId: 'm2' }); // #2 11:00–13:00
+  ctx.advance(HOUR);
+  await ctx.run('in', { messageId: 'm3' }); // #3 open since 14:00
+  ctx.advance(HOUR); // 15:00
+  const msg = async (options) => replyOf(await ctx.run('edit', { options })).content;
+  assert.equal(await msg({ shift: '1', end: '11:30' }), "⚠️ The end can't be Mon 14 Dec 11:30: your next shift started at Mon 14 Dec 11:00. Nothing was changed.");
+  assert.equal(await msg({ shift: '2', end: '14:30' }), "⚠️ The end can't be Mon 14 Dec 14:30: your next shift started at Mon 14 Dec 14:00. Nothing was changed.");
+  assert.equal(await msg({ shift: '2', start: '09:30' }), "⚠️ The start can't be Mon 14 Dec 09:30: your previous shift ended at Mon 14 Dec 10:00. Nothing was changed.");
+  assert.match(await msg({ shift: '1', end: '10:45' }), /^✏️ Shift corrected: Mon 14 Dec 08:00 – 10:45\.$/);
+  assert.match(await msg({ shift: '2', end: '14:00' }), /11:00 – 14:00/);
+  assert.equal(await msg({ shift: '3', end: '14:30' }), MSG.editPickShift('3')); // the open shift isn't editable
 });
 
 test('/klok edit: guidance and validation errors', async (t) => {
   const ctx = setup(t);
-  const msg = async (options) => replyOf(await ctx.run('edit', { options })).content;
-  assert.equal(await msg({ start: '08:00' }), MSG.editNoShift);
-  assert.equal(await msg({}), MSG.editNeedsOption);
-  assert.equal(await msg({ start: '25:00' }), MSG.badTime('25:00'));
-  assert.equal(await msg({ end: 'x' }), MSG.badTime('x'));
-
-  await workedShift(ctx, 2); // 08:00–10:00 (shift #1)
-  ctx.advance(HOUR);
-  await workedShift(ctx, 4, { pauseAfter: 1 }); // 11:00–15:00, pause 12–13 (shift #2)
-  ctx.advance(HOUR); // 16:00
-  assert.match(await msg({ start: '09:30' }), /previous shift ended at 10:00/);
-  assert.match(await msg({ start: '12:00' }), /must be before 12:00/);
-  assert.match(await msg({ end: '13:00' }), /must be after 13:00/);
-  assert.equal(await msg({ end: '16:30' }), MSG.editEndFuture(T0 + 8.5 * HOUR, ctx.now, TZ));
-  const s = ctx.store.getSession(2);
-  assert.equal(s.startedAt, T0 + 3 * HOUR);
-  assert.equal(s.endedAt, T0 + 7 * HOUR);
-
-  await ctx.run('in');
-  assert.equal(await msg({ end: '15:30' }), MSG.editOpenShift);
-  for (const options of [{ start: '1' }, {}]) assert.ok(isEphemeral(replyOf(await ctx.run('edit', { options }))));
+  const msg = async (options, userId) => {
+    const r = replyOf(await ctx.run('edit', { options, userId }));
+    assert.ok(isEphemeral(r));
+    return r.content;
+  };
+  assert.equal(await msg({ shift: '1', start: '08:00' }), MSG.editPickShift('1'));
+  await workedShift(ctx, 4, { pauseAfter: 1 }); // 08:00–12:00, pause 09–10
+  ctx.advance(HOUR); // 13:00
+  assert.equal(await msg({ shift: 'Mon 14 Dec', start: '08:00' }), MSG.editPickShift('Mon 14 Dec'));
+  assert.equal(await msg({ shift: '1', start: '08:00' }, 'intruder'), MSG.editPickShift('1'));
+  assert.equal(await msg({ shift: '1' }), MSG.editNeedsOption);
+  assert.equal(await msg({ shift: '1', start: '25:00' }), MSG.badTime('25:00'));
+  assert.equal(await msg({ shift: '1', end: 'x' }), MSG.badTime('x'));
+  assert.match(await msg({ shift: '1', start: '09:00' }), /start can't be Mon 14 Dec 09:00: it must be before Mon 14 Dec 09:00/);
+  assert.match(await msg({ shift: '1', end: '10:00' }), /end can't be Mon 14 Dec 10:00: it must be after Mon 14 Dec 10:00/);
+  assert.match(await msg({ shift: '1', end: '13:30' }), /that's in the future/);
+  const s = ctx.store.getSession(1);
+  assert.equal(s.startedAt, T0);
+  assert.equal(s.endedAt, T0 + 4 * HOUR);
 });
 
 test('/klok edit respects the user allowlist', async (t) => {
   const ctx = setup(t, { allowedUserIds: ['u1'] });
-  assert.equal(replyOf(await ctx.run('edit', { userId: 'u2', options: { start: '08:00' } })).content, MSG.notAllowed);
+  assert.equal(replyOf(await ctx.run('edit', { userId: 'u2', options: { shift: '1', start: '08:00' } })).content, MSG.notAllowed);
+});
+
+// ---- autocomplete ----------------------------------------------------------------
+async function complete(ctx, sub, name, value = '', opts = {}) {
+  const i = fakeAutocomplete({ sub, focused: { name, value }, ...opts });
+  await ctx.handle(i);
+  assert.equal(i.responses.length, 1, 'responds exactly once');
+  return i.responses[0];
+}
+
+test('autocomplete date: 8 days newest first, filtered by typed text', async (t) => {
+  const ctx = setup(t);
+  for (const sub of ['in', 'out']) {
+    const all = await complete(ctx, sub, 'date');
+    assert.equal(all.length, 8);
+    assert.deepEqual(all[0], { name: 'Today · Mon 14 Dec', value: '2026-12-14' });
+    assert.deepEqual(all[1], { name: 'Yesterday · Sun 13 Dec', value: '2026-12-13' });
+  }
+  assert.deepEqual(await complete(ctx, 'in', 'date', 'sat'), [{ name: 'Sat 12 Dec', value: '2026-12-12' }]);
+  assert.deepEqual(await complete(ctx, 'in', 'date', 'zzz'), []);
+});
+
+test('autocomplete shift: own finished shifts, newest first, filtered', async (t) => {
+  const ctx = setup(t);
+  ctx.advance(-DAY_MS); // Sun 08:00
+  await workedShift(ctx, 8);
+  ctx.advance(16 * HOUR); // Mon 08:00
+  await workedShift(ctx, 2, { pauseAfter: 1, messageId: 'm2' }); // 08:00–10:00 with 1 h pause
+  await ctx.run('in', { userId: 'u2', messageId: 'm3' });
+  await ctx.run('out', { userId: 'u2' });
+  await ctx.run('in', { messageId: 'm4' }); // open, not listed
+  const all = await complete(ctx, 'edit', 'shift');
+  assert.deepEqual(all, [
+    { name: 'Mon 14 Dec · 08:00–10:00 · 1 h', value: '2' },
+    { name: 'Sun 13 Dec · 08:00–16:00 · 8 h', value: '1' },
+  ]);
+  assert.deepEqual((await complete(ctx, 'edit', 'shift', 'sun')).map((c) => c.value), ['1']);
+  assert.deepEqual(await complete(ctx, 'edit', 'shift', '', { userId: 'nobody' }), []);
+});
+
+test('autocomplete: gates, unknown options, errors → empty list, never throws', async (t) => {
+  const ctx = setup(t, { allowedUserIds: ['u1'], allowedChannelIds: ['c1'] });
+  assert.deepEqual(await complete(ctx, 'in', 'date', '', { userId: 'u2' }), []);
+  assert.deepEqual(await complete(ctx, 'in', 'date', '', { channelId: 'other' }), []);
+  assert.deepEqual(await complete(ctx, 'in', 'date', '', { guildId: null }), []);
+  assert.deepEqual(await complete(ctx, 'edit', 'start'), []);
+  assert.deepEqual(await complete(ctx, 'month', 'date'), []);
+  assert.equal((await complete(ctx, 'in', 'date')).length, 8);
+
+  // another command's autocomplete is ignored
+  const other = fakeAutocomplete({ sub: 'in', focused: { name: 'date', value: '' }, commandName: 'other' });
+  await ctx.handle(other);
+  assert.equal(other.responses.length, 0);
+
+  // respond() failing (interaction expired) is logged, not thrown
+  const failing = fakeAutocomplete({ sub: 'in', focused: { name: 'date', value: '' }, respondImpl: async () => { throw new Error('Unknown interaction'); } });
+  await ctx.handle(failing);
+  assert.ok(ctx.logger.logs.warn.some((l) => l.includes('autocomplete')));
+
+  // DB failure → []
+  ctx.store.close();
+  assert.deepEqual(await complete(ctx, 'edit', 'shift'), []);
+  assert.ok(ctx.logger.logs.error.some((l) => l.includes('Autocomplete failed')));
 });
 
 // ---- long-shift warning in commands ------------------------------------------------

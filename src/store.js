@@ -41,15 +41,15 @@ export const ERR = Object.freeze({
   OVERLAP: 'overlap',
   BEFORE_SEGMENT: 'before_segment',
   // /klok edit
-  HAS_OPEN: 'has_open',
-  NO_FINISHED: 'no_finished',
-  STALE: 'stale',
+  NOT_FOUND: 'not_found',
   START_TOO_LATE: 'start_too_late',
   END_TOO_EARLY: 'end_too_early',
+  OVERLAP_NEXT: 'overlap_next',
 });
 
-/** How far back `/klok in at:` may start a shift. */
-export const MAX_BACKDATE_MS = 24 * 60 * 60 * 1000;
+/** How far back `/klok in date: time:` may start a shift. */
+// 8 × 24 h, so every day offered in the date list (today + the previous 7 days) works at any time of day.
+export const MAX_BACKDATE_MS = 8 * 24 * 60 * 60 * 1000;
 
 /** Add columns that newer versions need to databases created by older versions. */
 function migrate(db) {
@@ -97,8 +97,14 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
     insertSession: db.prepare(
       `INSERT INTO sessions (user_id, guild_id, channel_id, started_at, status) VALUES (?, ?, ?, ?, 'active')`,
     ),
-    lastFinished: db.prepare(`SELECT * FROM sessions WHERE user_id = ? AND status = 'done' ORDER BY ended_at DESC, id DESC LIMIT 1`),
+    recentFinished: db.prepare(
+      `SELECT * FROM sessions WHERE user_id = ? AND status = 'done' ORDER BY started_at DESC, id DESC LIMIT ?`,
+    ),
     latestEndExcept: db.prepare(`SELECT MAX(ended_at) AS e FROM sessions WHERE user_id = ? AND status = 'done' AND id <> ?`),
+    prevEnd: db.prepare(
+      `SELECT MAX(ended_at) AS e FROM sessions WHERE user_id = ? AND status = 'done' AND id <> ? AND started_at < ?`,
+    ),
+    nextStart: db.prepare(`SELECT MIN(started_at) AS s FROM sessions WHERE user_id = ? AND id <> ? AND started_at > ?`),
     setSegmentStart: db.prepare(`UPDATE segments SET start_at = ? WHERE id = ?`),
     setTimes: db.prepare(`UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?`),
     markReminded: db.prepare(`UPDATE sessions SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL AND status <> 'done'`),
@@ -241,25 +247,30 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
       });
     },
 
-    /** The user's most recently finished shift (or null). */
-    getLastFinishedSession(userId) {
-      return rowToSession(q.lastFinished.get(userId));
+    /**
+     * The user's most recent finished shifts, newest first, each with its segments.
+     * @returns {{ session, segments }[]}
+     */
+    listFinishedSessions(userId, limit = 25) {
+      return q.recentFinished.all(userId, limit).map((r) => {
+        const session = rowToSession(r);
+        return { session, segments: store.getSegments(session.id) };
+      });
     },
 
     /**
-     * Move the start and/or end of the user's most recent finished shift. Only the first segment's
-     * start and the last segment's end change; pauses inside stay. Validated and atomic.
-     * @param {{ sessionId: number, start?: number | null, end?: number | null }} change
-     *   sessionId: the shift the caller resolved the times against (guards against races)
+     * Move the start and/or end of one of the user's finished shifts. Only the first segment's
+     * start and the last segment's end change; pauses inside stay. Validated and atomic:
+     * no empty/negative segment, end <= now, no overlap with the shifts before and after
+     * (including an open shift).
+     * @param {{ start?: number | null, end?: number | null }} change
      */
-    editLastShift(userId, { sessionId, start = null, end = null }, now) {
+    editShift(userId, sessionId, { start = null, end = null }, now) {
       return tx(() => {
-        if (q.openByUser.get(userId)) return { ok: false, error: ERR.HAS_OPEN };
-        const s = rowToSession(q.lastFinished.get(userId));
-        if (!s) return { ok: false, error: ERR.NO_FINISHED };
-        if (sessionId !== undefined && s.id !== sessionId) return { ok: false, error: ERR.STALE };
+        const s = rowToSession(q.byId.get(sessionId));
+        if (!s || s.userId !== userId || s.status !== 'done') return { ok: false, error: ERR.NOT_FOUND };
         const segs = q.segments.all(s.id);
-        if (!segs.length) return { ok: false, error: ERR.NO_FINISHED };
+        if (!segs.length) return { ok: false, error: ERR.NOT_FOUND };
         const first = segs[0];
         const last = segs.at(-1);
         const newStart = start ?? Number(first.start_at);
@@ -268,7 +279,7 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
         const lastStart = segs.length === 1 ? newStart : Number(last.start_at);
         if (start !== null) {
           if (newStart >= firstEnd) return { ok: false, error: ERR.START_TOO_LATE, limit: firstEnd, session: s };
-          const prevEnd = q.latestEndExcept.get(userId, s.id)?.e;
+          const prevEnd = q.prevEnd.get(userId, s.id, s.startedAt)?.e;
           if (prevEnd !== null && prevEnd !== undefined && newStart < Number(prevEnd)) {
             return { ok: false, error: ERR.OVERLAP, limit: Number(prevEnd), session: s };
           }
@@ -276,6 +287,10 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
         if (end !== null) {
           if (newEnd > now) return { ok: false, error: ERR.IN_FUTURE, session: s };
           if (newEnd <= lastStart) return { ok: false, error: ERR.END_TOO_EARLY, limit: lastStart, session: s };
+          const nextStart = q.nextStart.get(userId, s.id, s.startedAt)?.s;
+          if (nextStart !== null && nextStart !== undefined && newEnd > Number(nextStart)) {
+            return { ok: false, error: ERR.OVERLAP_NEXT, limit: Number(nextStart), session: s };
+          }
         }
         q.setSegmentStart.run(newStart, first.id);
         q.closeSegment.run(newEnd, last.id);
@@ -283,7 +298,7 @@ export function openStore({ dataDir = process.env.DATA_DIR || './data', filename
         const segments = q.segments.all(s.id).map(rowToSegment);
         // Defensive: never commit an inconsistent shift.
         for (const seg of segments) {
-          if (seg.end === null || seg.end <= seg.start) throw new Error(`editLastShift produced an invalid segment in session #${s.id}`);
+          if (seg.end === null || seg.end <= seg.start) throw new Error(`editShift produced an invalid segment in session #${s.id}`);
         }
         return { ok: true, session: rowToSession(q.byId.get(s.id)), segments, previous: s };
       });

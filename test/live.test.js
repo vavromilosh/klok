@@ -143,7 +143,7 @@ test('reminder: one DM after the threshold, never again (also after restart)', a
   await ctx.live.tick();
   assert.equal(ctx.client.dms.length, 1);
   assert.equal(ctx.client.dms[0].userId, 'a');
-  assert.match(ctx.client.dms[0].payload.content, /^⏰ You've been clocked in for 10 h \(since 01:00\)\. Still working\?.*`\/klok out at:HH:MM` in <#work>\.$/);
+  assert.match(ctx.client.dms[0].payload.content, /^⏰ You've been clocked in for 10 h \(since 01:00\)\. Still working\?.*`\/klok out time:HH:MM` in <#work> \(add `date:` if it was another day\)\.$/);
   assert.equal(ctx.store.getSession(a.id).remindedAt, 10 * HOUR);
   assert.match(ctx.client.edits.at(-1).embed.description, /⚠️ Clocked in for over 10 h/); // panel warning
 
