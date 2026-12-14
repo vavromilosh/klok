@@ -94,7 +94,7 @@ export const commandsJson = [klokCommand.toJSON()];
 const code = (value) => `\`${String(value).replaceAll('`', "'")}\``;
 
 export const MSG = Object.freeze({
-  notAllowed: '🔒 Sorry, only selected users can use this bot. If you think this is a mistake, contact the admin.',
+  notAllowed: '🔒 Only members with the required role can track time here. Ask a server admin for access.',
   guildOnly: 'This command only works in a server, not in direct messages.',
   wrongChannel: (ids) => `⏱️ Klok only works in ${ids.map((id) => `<#${id}>`).join(', ')}.`,
   error: '⚠️ Something went wrong. Please try again in a moment.',
@@ -153,6 +153,18 @@ const ephemeral = (content) => ({ content, flags: MessageFlags.Ephemeral });
  */
 export const SILENT = Object.freeze({ flags: MessageFlags.SuppressNotifications, allowedMentions: Object.freeze({ parse: [] }) });
 
+/**
+ * Role IDs of the interaction's member. `member.roles` is a GuildMemberRoleManager (cached guild)
+ * or a plain array of role-id strings (APIInteractionGuildMember). Missing member → no roles.
+ */
+export function memberRoleIds(member) {
+  const roles = member?.roles;
+  if (!roles) return [];
+  if (Array.isArray(roles)) return roles.map(String);
+  if (roles.cache && typeof roles.cache.keys === 'function') return [...roles.cache.keys()].map(String);
+  return [];
+}
+
 /** Subcommands that only view data – open to everyone in the allowed channel(s). */
 const VIEW_SUBCOMMANDS = new Set(['history', 'month']);
 
@@ -162,7 +174,8 @@ const VIEW_SUBCOMMANDS = new Set(['history', 'month']);
  *   live: { update(sessionId: number): Promise<unknown> },
  *   renderTimeline: (args: { segments: any[], end: number, timeZone: string }) => Promise<Buffer>,
  *   timeZone: string,
- *   allowedUserIds?: string[],   // who may track time (empty = everyone)
+ *   allowedUserIds?: string[],   // who may track time (with allowedRoleIds: both empty = everyone)
+ *   allowedRoleIds?: string[],   // members with any of these roles may track time too
  *   allowedChannelIds?: string[], // where Klok works at all (empty = everywhere)
  *   remindAfterMs?: number,      // long-shift warning on the panel (0 = off)
  *   now?: () => number,
@@ -175,6 +188,7 @@ export function createCommandHandler({
   renderTimeline,
   timeZone,
   allowedUserIds = [],
+  allowedRoleIds = [],
   allowedChannelIds = [],
   remindAfterMs = 0,
   now = Date.now,
@@ -182,8 +196,17 @@ export function createCommandHandler({
 }) {
   const liveOpts = { remindAfterMs };
   const allowed = new Set(allowedUserIds);
+  const allowedRoles = new Set(allowedRoleIds);
   const allowedChannels = new Set(allowedChannelIds);
   const tz = timeZone;
+
+  /** May this user track time? Both lists empty → everyone; otherwise listed user OR any allowed role. */
+  function canTrack(interaction) {
+    if (allowed.size === 0 && allowedRoles.size === 0) return true;
+    if (allowed.has(interaction.user?.id)) return true;
+    if (allowedRoles.size === 0) return false;
+    return memberRoleIds(interaction.member).some((id) => allowedRoles.has(id));
+  }
 
   /** Summary message (embed + timeline PNG) for a finished session. Never throws on render errors. */
   async function buildSummaryMessage(session, segments) {
@@ -461,14 +484,14 @@ export function createCommandHandler({
     return [];
   }
 
-  /** Autocomplete for /klok (same channel and user gates as the commands). Never rejects. */
+  /** Autocomplete for /klok (same channel and user/role gates as the commands). Never rejects. */
   async function handleAutocomplete(interaction) {
     let choices = [];
     try {
       const gated =
         !interaction.inGuild() ||
         (allowedChannels.size > 0 && !allowedChannels.has(interaction.channelId)) ||
-        (allowed.size > 0 && !allowed.has(interaction.user.id));
+        !canTrack(interaction);
       if (!gated) {
         choices = autocompleteChoices(interaction.options.getSubcommand(), interaction.options.getFocused(true), interaction.user.id);
       }
@@ -501,7 +524,7 @@ export function createCommandHandler({
       }
       const sub = button ? null : interaction.options.getSubcommand();
       const viewOnly = sub !== null && VIEW_SUBCOMMANDS.has(sub);
-      if (!viewOnly && allowed.size > 0 && !allowed.has(interaction.user.id)) {
+      if (!viewOnly && !canTrack(interaction)) {
         return await interaction.reply(ephemeral(MSG.notAllowed));
       }
       if (button) return await handleButton(interaction, button);

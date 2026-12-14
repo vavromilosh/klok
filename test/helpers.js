@@ -80,13 +80,25 @@ export function fakeClient({ editImpl, dmImpl } = {}) {
   };
 }
 
+/**
+ * Fake guild member for the `roles` option:
+ *   undefined → no member; ['r1'] → GuildMemberRoleManager-like ({ cache: Map });
+ *   { raw: ['r1'] } → plain array of role IDs (APIInteractionGuildMember).
+ */
+function fakeMember(roles) {
+  if (roles === undefined) return undefined;
+  if (roles && Array.isArray(roles.raw)) return { roles: [...roles.raw] };
+  return { roles: { cache: new Map(roles.map((id) => [id, { id }])) } };
+}
+
 /** Fake ChatInputCommandInteraction capturing replies. */
-export function fakeInteraction({ sub, userId = 'u1', guildId = 'g1', channelId = 'c1', messageId = 'm1', replyImpl, options = {}, button, client } = {}) {
+export function fakeInteraction({ sub, userId = 'u1', roles, guildId = 'g1', channelId = 'c1', messageId = 'm1', replyImpl, options = {}, button, client } = {}) {
   const calls = [];
   const i = {
     calls,
     commandName: 'klok',
     user: { id: userId },
+    member: fakeMember(roles),
     guildId,
     channelId,
     replied: false,
@@ -131,11 +143,12 @@ export function fakeInteraction({ sub, userId = 'u1', guildId = 'g1', channelId 
 }
 
 /** Fake AutocompleteInteraction capturing the choices sent with respond(). */
-export function fakeAutocomplete({ sub, focused, userId = 'u1', guildId = 'g1', channelId = 'c1', commandName = 'klok', respondImpl } = {}) {
+export function fakeAutocomplete({ sub, focused, userId = 'u1', roles, guildId = 'g1', channelId = 'c1', commandName = 'klok', respondImpl } = {}) {
   const i = {
     responses: [],
     commandName,
     user: { id: userId },
+    member: fakeMember(roles),
     guildId,
     channelId,
     isAutocomplete: () => true,

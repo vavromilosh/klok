@@ -23,7 +23,7 @@
 - **History and monthly totals.** `/klok history` shows the last 7 days. `/klok month` shows a month by day and by week, with days worked and the average per day.
 - **View a teammate's time.** `/klok month person:@someone month:December` (visible only to you).
 - **Quiet by design.** Public messages are sent as *silent* messages, so nobody gets a sound, push notification or ping.
-- **Lockable.** Limit who may track time and which channel(s) the bot works in.
+- **Lockable.** Limit who may track time (by user or by Discord role) and which channel(s) the bot works in. Anyone in an allowed channel can still view summaries.
 - **Survives restarts.** Data lives in SQLite, and open shifts resume their live panel after a restart.
 
 ## Commands
@@ -96,7 +96,8 @@ Fill in `.env`:
 | `DISCORD_TOKEN` | yes | Bot token from step 1 |
 | `DISCORD_CLIENT_ID` | yes | Application ID from step 1 |
 | `DISCORD_GUILD_ID` | no | Register commands only on this server (appears instantly). Empty = global |
-| `ALLOWED_USER_IDS` | no | Comma-separated user IDs who may **track time**. Empty = everyone. Anyone in an allowed channel can still **view** summaries |
+| `ALLOWED_USER_IDS` | no | Comma-separated user IDs who may **track time**. If this and `ALLOWED_ROLE_IDS` are both empty, everyone may track. Anyone in an allowed channel can still **view** summaries |
+| `ALLOWED_ROLE_IDS` | no | Comma-separated role IDs. Members with at least one of these roles may **track time** (in addition to `ALLOWED_USER_IDS`). Empty = no role-based access |
 | `ALLOWED_CHANNEL_IDS` | no | Comma-separated channel IDs where Klok works. Empty = everywhere |
 | `TZ_NAME` | no | IANA time zone for times and days, default `Europe/Bratislava` |
 | `DATA_DIR` | no | Folder for the `klok.db` database, default `./data` |
@@ -104,6 +105,14 @@ Fill in `.env`:
 | `PORT` | no | If set, starts a tiny health endpoint (`200 ok`) for hosts that need an open port |
 
 > **How to get IDs:** in Discord go to *User Settings → Advanced → Developer Mode*. Then right-click a user, channel or server → **Copy ID**.
+
+#### Give access with a role
+
+1. In *Server Settings → Roles*, create a role (e.g. `Klok`) and give it to the people who should track time.
+2. Right-click the role → **Copy Role ID** and put it in `ALLOWED_ROLE_IDS`.
+3. Optional: make the Klok channel visible only to that role and the bot's own role (channel → *Edit Channel → Permissions*: deny *View Channel* for `@everyone`, allow it for both roles).
+
+Tracking is then allowed for anyone listed in `ALLOWED_USER_IDS` **or** holding one of the roles; everyone else gets a private "required role" message. Viewing (`/klok history`, `/klok month`) stays open to anyone in the channel.
 
 ### 4. Register the slash command and run
 
@@ -135,7 +144,7 @@ You should see `✔ Logged in as Klok#1234` followed by the servers the bot is i
    railway service link klok
    railway volume add --mount-path /data   # persistent disk for the database
    ```
-   Add `ALLOWED_USER_IDS` / `ALLOWED_CHANNEL_IDS` the same way if you want them.
+   Add `ALLOWED_USER_IDS` / `ALLOWED_ROLE_IDS` / `ALLOWED_CHANNEL_IDS` the same way if you want them.
 3. In the Railway dashboard, open **klok → Variables** and add `DISCORD_TOKEN`.
 4. Register the command once (from your machine, with `.env` filled in) and deploy:
    ```bash

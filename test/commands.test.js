@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MessageFlags } from 'discord.js';
-import { createCommandHandler, parseAllowedUserIds, MSG, commandsJson } from '../src/commands.js';
+import { createCommandHandler, parseAllowedUserIds, memberRoleIds, MSG, commandsJson } from '../src/commands.js';
 import { createLiveUpdater } from '../src/live.js';
 import { MINUTE, HOUR } from '../src/session.js';
 import { tempStore, fakeClient, fakeInteraction, fakeAutocomplete, silentLogger } from './helpers.js';
@@ -11,7 +11,7 @@ const T0 = Date.parse('2026-12-14T07:00:00Z'); // 08:00 local
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 
-function setup(t, { allowedUserIds = [], allowedChannelIds = [], renderTimeline, editImpl, remindAfterMs = 0 } = {}) {
+function setup(t, { allowedUserIds = [], allowedRoleIds = [], allowedChannelIds = [], renderTimeline, editImpl, remindAfterMs = 0 } = {}) {
   const ts = tempStore();
   t.after(ts.cleanup);
   let clock = T0;
@@ -25,6 +25,7 @@ function setup(t, { allowedUserIds = [], allowedChannelIds = [], renderTimeline,
     live,
     timeZone: TZ,
     allowedUserIds,
+    allowedRoleIds,
     allowedChannelIds,
     remindAfterMs,
     now,
@@ -261,8 +262,8 @@ test('ignores other commands / non-chat interactions', async (t) => {
 });
 
 // ---- buttons -------------------------------------------------------------
-const click = (ctx, customId, { userId = 'u1', messageId = 'm1' } = {}) =>
-  ctx.run(undefined, { userId, button: { customId, messageId }, client: ctx.client });
+const click = (ctx, customId, { userId = 'u1', messageId = 'm1', roles } = {}) =>
+  ctx.run(undefined, { userId, roles, button: { customId, messageId }, client: ctx.client });
 
 test('button: pause/unpause updates the live message in place', async (t) => {
   const ctx = setup(t);
@@ -750,4 +751,80 @@ test('/klok status and buttons show the long-shift warning past REMIND_AFTER_HOU
   assert.match(replyOf(await ctx.run('status')).embeds[0].toJSON().description, /⚠️ Clocked in for over 10 h/);
   const p = await click(ctx, 'klok:pause:1');
   assert.match(p.calls[0][1].embeds[0].toJSON().description, /⚠️ Clocked in for over 10 h/);
+});
+
+// ---- ALLOWED_ROLE_IDS ----------------------------------------------------------------
+test('memberRoleIds reads a role manager, a raw array, or nothing', () => {
+  assert.deepEqual(memberRoleIds({ roles: { cache: new Map([['r1', {}], ['r2', {}]]) } }), ['r1', 'r2']);
+  assert.deepEqual(memberRoleIds({ roles: ['r1', 'r3'] }), ['r1', 'r3']);
+  assert.deepEqual(memberRoleIds(undefined), []);
+  assert.deepEqual(memberRoleIds(null), []);
+  assert.deepEqual(memberRoleIds({}), []);
+});
+
+test('ALLOWED_ROLE_IDS: member with the role may track (role manager and raw array)', async (t) => {
+  const ctx = setup(t, { allowedRoleIds: ['worker'] });
+  const a = replyOf(await ctx.run('in', { userId: 'a', roles: ['other', 'worker'] }));
+  assert.ok(!isEphemeral(a));
+  assert.ok(ctx.store.getOpenSession('a'));
+  const b = replyOf(await ctx.run('in', { userId: 'b', roles: { raw: ['worker'] } }));
+  assert.ok(!isEphemeral(b));
+  assert.ok(ctx.store.getOpenSession('b'));
+});
+
+test('ALLOWED_ROLE_IDS: member without the role (or no member) is refused', async (t) => {
+  const ctx = setup(t, { allowedRoleIds: ['worker'] });
+  for (const roles of [['other'], { raw: ['other'] }, [], undefined]) {
+    const r = replyOf(await ctx.run('in', { userId: 'x', roles }));
+    assert.ok(isEphemeral(r));
+    assert.equal(r.content, MSG.notAllowed);
+  }
+  assert.equal(ctx.store.getOpenSession('x'), null);
+  assert.equal(replyOf(await ctx.run('status', { userId: 'x', roles: ['other'] })).content, MSG.notAllowed);
+});
+
+test('ALLOWED_ROLE_IDS + ALLOWED_USER_IDS: listed user without the role is allowed', async (t) => {
+  const ctx = setup(t, { allowedUserIds: ['boss'], allowedRoleIds: ['worker'] });
+  assert.ok(!isEphemeral(replyOf(await ctx.run('in', { userId: 'boss' }))));
+  assert.ok(!isEphemeral(replyOf(await ctx.run('in', { userId: 'w', roles: ['worker'] }))));
+  assert.equal(replyOf(await ctx.run('in', { userId: 'x', roles: ['other'] })).content, MSG.notAllowed);
+});
+
+test('both allowlists empty → everyone may track, with or without roles', async (t) => {
+  const ctx = setup(t);
+  assert.ok(!isEphemeral(replyOf(await ctx.run('in', { userId: 'a' }))));
+  assert.ok(!isEphemeral(replyOf(await ctx.run('in', { userId: 'b', roles: ['whatever'] }))));
+});
+
+test('ALLOWED_ROLE_IDS applies to buttons', async (t) => {
+  const ctx = setup(t, { allowedRoleIds: ['worker'] });
+  await ctx.run('in', { roles: ['worker'] });
+  const denied = replyOf(await click(ctx, 'klok:pause:1', { roles: ['other'] }));
+  assert.equal(denied.content, MSG.notAllowed);
+  assert.ok(isEphemeral(denied));
+  assert.equal(ctx.store.getSession(1).status, 'active');
+  const ok = await click(ctx, 'klok:pause:1', { roles: { raw: ['worker'] } });
+  assert.equal(ok.calls[0][0], 'update');
+  assert.equal(ctx.store.getSession(1).status, 'paused');
+});
+
+test('ALLOWED_ROLE_IDS applies to autocomplete', async (t) => {
+  const ctx = setup(t, { allowedRoleIds: ['worker'] });
+  assert.deepEqual(await complete(ctx, 'in', 'date', '', { roles: ['other'] }), []);
+  assert.deepEqual(await complete(ctx, 'in', 'date', ''), []);
+  assert.equal((await complete(ctx, 'in', 'date', '', { roles: ['worker'] })).length, 8);
+  assert.equal((await complete(ctx, 'out', 'date', '', { roles: { raw: ['worker'] } })).length, 8);
+});
+
+test('ALLOWED_ROLE_IDS: viewing month/history works without the role', async (t) => {
+  const ctx = setup(t, { allowedRoleIds: ['worker'] });
+  await ctx.run('in', { userId: 'w', roles: ['worker'] });
+  ctx.advance(3 * HOUR);
+  await ctx.run('out', { userId: 'w', roles: ['worker'] });
+  const view = { userId: 'guest', options: { person: { id: 'w' } } };
+  const m = replyOf(await ctx.run('month', view));
+  assert.ok(isEphemeral(m));
+  assert.match(m.embeds[0].toJSON().description, /## ⏱️ 3 h/);
+  const h = replyOf(await ctx.run('history', { ...view, roles: ['other'] }));
+  assert.equal(h.embeds[0].toJSON().fields[0].value, '**3 h** · 1 shift');
 });

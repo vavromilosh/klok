@@ -27,6 +27,7 @@ try {
 }
 
 const allowedUserIds = parseAllowedUserIds(process.env.ALLOWED_USER_IDS);
+const allowedRoleIds = parseAllowedUserIds(process.env.ALLOWED_ROLE_IDS);
 const allowedChannelIds = parseAllowedUserIds(process.env.ALLOWED_CHANNEL_IDS);
 const dataDir = process.env.DATA_DIR?.trim() || './data';
 const remindAfterMs = parseRemindAfterHours(process.env.REMIND_AFTER_HOURS);
@@ -63,6 +64,7 @@ const handleInteraction = createCommandHandler({
   renderTimeline,
   timeZone,
   allowedUserIds,
+  allowedRoleIds,
   allowedChannelIds,
   remindAfterMs,
 });
@@ -71,7 +73,8 @@ client.once(Events.ClientReady, (c) => {
   const open = store.listOpenSessions().length;
   console.log(
     `✔ Logged in as ${c.user.tag}. Time zone: ${timeZone}. ` +
-      `Allowed users: ${allowedUserIds.length ? allowedUserIds.join(', ') : 'everyone'}. ` +
+      `Allowed users: ${allowedUserIds.length ? allowedUserIds.join(', ') : allowedRoleIds.length ? 'none (roles only)' : 'everyone'}. ` +
+      `Allowed roles: ${allowedRoleIds.length ? allowedRoleIds.join(', ') : allowedUserIds.length ? 'none (users only)' : 'any'}. ` +
       `Channels: ${allowedChannelIds.length ? allowedChannelIds.join(', ') : 'all'}. ` +
       `Long-shift reminder: ${remindAfterMs ? `after ${remindAfterMs / 3_600_000} h` : 'off'}. ` +
       `Open shifts: ${open}.`,
