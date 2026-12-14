@@ -828,3 +828,43 @@ test('ALLOWED_ROLE_IDS: viewing month/history works without the role', async (t)
   const h = replyOf(await ctx.run('history', { ...view, roles: ['other'] }));
   assert.equal(h.embeds[0].toJSON().fields[0].value, '**3 h** · 1 shift');
 });
+
+// ---- several shifts on one day ---------------------------------------------
+test('second shift of the day: timeline shows the whole day, embed adds a day total', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in'); // 08:00
+  ctx.advance(4 * HOUR);
+  const first = replyOf(await ctx.run('out')); // 12:00
+  assert.equal(first.embeds[0].toJSON().fields.find((f) => f.name === 'Day total'), undefined);
+  assert.equal(ctx.renders.at(-1).title, undefined);
+
+  ctx.advance(3 * HOUR);
+  await ctx.run('in', { messageId: 'm2' }); // 15:00
+  ctx.advance(3 * HOUR);
+  const second = replyOf(await ctx.run('out')); // 18:00
+  const e = second.embeds[0].toJSON();
+  const f = Object.fromEntries(e.fields.map((x) => [x.name, x.value]));
+  assert.equal(f['Time'], '15:00 – 18:00'); // the shift itself
+  assert.equal(f['Worked'], '3 h');
+  assert.equal(f['Day total'], '**7 h** · 2 shifts');
+  const r = ctx.renders.at(-1);
+  assert.equal(r.title, 'Day timeline · 2 shifts');
+  assert.equal(r.end, T0 + 10 * HOUR);
+  assert.deepEqual(r.segments, [
+    { kind: 'work', start: T0, end: T0 + 4 * HOUR },
+    { kind: 'work', start: T0 + 7 * HOUR, end: T0 + 10 * HOUR },
+  ]);
+});
+
+test('a shift on another day is not mixed into the day timeline', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(2 * HOUR);
+  await ctx.run('out');
+  ctx.advance(DAY_MS);
+  await ctx.run('in', { messageId: 'm2' });
+  ctx.advance(HOUR);
+  const r = replyOf(await ctx.run('out'));
+  assert.equal(r.embeds[0].toJSON().fields.find((x) => x.name === 'Day total'), undefined);
+  assert.equal(ctx.renders.at(-1).segments.length, 1);
+});

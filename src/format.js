@@ -237,7 +237,7 @@ export function buildFinalLiveEmbed(session, segments, timeZone = DEFAULT_TZ) {
 }
 
 /** Summary embed sent as the reply to /klok out. */
-export function buildSummaryEmbed(session, segments, timeZone = DEFAULT_TZ, { withImage = false } = {}) {
+export function buildSummaryEmbed(session, segments, timeZone = DEFAULT_TZ, { withImage = false, day = null } = {}) {
   const end = session.endedAt ?? segments.at(-1)?.end ?? session.startedAt;
   const t = computeTotals(segments, end);
   const sameDay = dayKey(session.startedAt, timeZone) === dayKey(end, timeZone);
@@ -255,6 +255,10 @@ export function buildSummaryEmbed(session, segments, timeZone = DEFAULT_TZ, { wi
       { name: 'Pauses', value: String(t.pauseCount), inline: true },
     )
     .setTimestamp(end);
+  // Several shifts that day → whole-day total (the timeline then shows the whole day too).
+  if (day && day.shifts > 1) {
+    embed.addFields({ name: 'Day total', value: `**${formatDuration(day.workMs)}** · ${shiftsWord(day.shifts)}` });
+  }
   if (withImage) embed.setImage('attachment://timeline.png');
   return embed;
 }

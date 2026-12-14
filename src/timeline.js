@@ -208,7 +208,7 @@ const SCALE = 2;
  * @param {{ segments: Segment[], end: number, timeZone?: string }} opts
  * @returns {Promise<Buffer>}
  */
-export async function renderTimeline({ segments, end, timeZone }) {
+export async function renderTimeline({ segments, end, timeZone, title = 'Shift timeline' }) {
   ensureFonts();
   const tz = timeZone || process.env.TZ_NAME || 'Europe/Bratislava';
   const segs = normalise(segments, end);
@@ -248,7 +248,7 @@ export async function renderTimeline({ segments, end, timeZone }) {
   ctx.textAlign = 'left';
   ctx.fillStyle = C.text;
   ctx.font = font(20, true);
-  ctx.fillText('Shift timeline', PAD, 40);
+  ctx.fillText(title, PAD, 40);
 
   const range = sameDay(startP, endP)
     ? `${dateLong(startP)}  ·  ${hhmm(startP)} – ${hhmm(endP)}`
@@ -273,7 +273,8 @@ export async function renderTimeline({ segments, end, timeZone }) {
   ctx.font = font(13);
   ctx.fillStyle = C.faint;
   ctx.textAlign = 'right';
-  ctx.fillText(`Total ${formatDuration(shift.end - shift.start)}`, W - PAD, 62);
+  // Work + pause (not end − start), so gaps between several shifts of a day are not counted.
+  ctx.fillText(`Total ${formatDuration(workMs + pauseMs)}`, W - PAD, 62);
 
   // --- Bar ----------------------------------------------------------------
   ctx.save();

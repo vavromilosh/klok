@@ -4,6 +4,7 @@ import { ERR } from './store.js';
 import {
   computeHistory,
   computeMonth,
+  computeTotals,
   DAY,
   dayKey,
   localDateTime,
@@ -11,6 +12,8 @@ import {
   parseClockTime,
   parseDateInput,
   parseDayKey,
+  startOfLocalDay,
+  startOfNextLocalDay,
 } from './session.js';
 import {
   BUTTON,
@@ -209,16 +212,44 @@ export function createCommandHandler({
   }
 
   /** Summary message (embed + timeline PNG) for a finished session. Never throws on render errors. */
+  /**
+   * All finished shifts of the user that started on the same local day as `session`
+   * (always including `session` itself), oldest first.
+   */
+  function finishedShiftsOfDay(session, segments) {
+    const from = startOfLocalDay(session.startedAt, tz);
+    const to = startOfNextLocalDay(session.startedAt, tz);
+    const list = store
+      .sessionsOverlapping(session.userId, from, to)
+      .filter((d) => d.session.status === 'done' && d.startedAt >= from && d.startedAt < to && d.session.id !== session.id)
+      .map((d) => ({ session: d.session, segments: d.segments }));
+    list.push({ session, segments });
+    return list.sort((a, b) => a.session.startedAt - b.session.startedAt);
+  }
+
   async function buildSummaryMessage(session, segments) {
+    // With several shifts on the same day, the timeline shows the whole day and the embed adds a day total.
+    const dayShifts = finishedShiftsOfDay(session, segments);
+    const multi = dayShifts.length > 1;
+    const daySegments = multi ? dayShifts.flatMap((d) => d.segments) : segments;
+    const dayEnd = multi ? Math.max(...dayShifts.map((d) => d.session.endedAt ?? d.session.startedAt)) : session.endedAt;
+    const day = multi
+      ? { workMs: dayShifts.reduce((a, d) => a + computeTotals(d.segments, d.session.endedAt).workMs, 0), shifts: dayShifts.length }
+      : null;
     let png = null;
     try {
-      png = await renderTimeline({ segments, end: session.endedAt, timeZone: tz });
+      png = await renderTimeline({
+        segments: daySegments,
+        end: dayEnd,
+        timeZone: tz,
+        title: multi ? `Day timeline · ${dayShifts.length} shifts` : undefined,
+      });
       if (!Buffer.isBuffer(png) && !(png instanceof Uint8Array)) throw new Error('renderTimeline did not return a Buffer');
     } catch (err) {
       logger.error(`[klok out] Timeline rendering failed (session #${session.id}):`, err);
       png = null;
     }
-    const embed = buildSummaryEmbed(session, segments, tz, { withImage: Boolean(png) });
+    const embed = buildSummaryEmbed(session, segments, tz, { withImage: Boolean(png), day });
     const files = png ? [new AttachmentBuilder(Buffer.from(png), { name: 'timeline.png' })] : [];
     return { embeds: [embed], files };
   }
