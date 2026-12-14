@@ -1,0 +1,405 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { MessageFlags } from 'discord.js';
+import { createCommandHandler, parseAllowedUserIds, MSG, commandsJson } from '../src/commands.js';
+import { createLiveUpdater } from '../src/live.js';
+import { MINUTE, HOUR } from '../src/session.js';
+import { tempStore, fakeClient, fakeInteraction, silentLogger } from './helpers.js';
+
+const TZ = 'Europe/Bratislava';
+const T0 = Date.parse('2026-12-14T07:00:00Z'); // 08:00 local
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+function setup(t, { allowedUserIds = [], allowedChannelIds = [], renderTimeline, editImpl } = {}) {
+  const ts = tempStore();
+  t.after(ts.cleanup);
+  let clock = T0;
+  const now = () => clock;
+  const client = fakeClient({ editImpl });
+  const logger = silentLogger();
+  const live = createLiveUpdater({ client, store: ts.store, timeZone: TZ, now, logger });
+  const renders = [];
+  const handle = createCommandHandler({
+    store: ts.store,
+    live,
+    timeZone: TZ,
+    allowedUserIds,
+    allowedChannelIds,
+    now,
+    logger,
+    renderTimeline: renderTimeline ?? (async (args) => { renders.push(args); return PNG; }),
+  });
+  const run = async (sub, opts = {}) => {
+    const i = fakeInteraction({ sub, ...opts });
+    await handle(i);
+    await live.idle();
+    return i;
+  };
+  return { store: ts.store, client, logger, live, handle, run, renders, advance: (ms) => (clock += ms), get now() { return clock; } };
+}
+
+const isEphemeral = (opts) => opts.flags === MessageFlags.Ephemeral;
+const replyOf = (i) => i.calls.find((c) => c[0] === 'reply')?.[1];
+
+test('command definition has the 7 subcommands, guild only', () => {
+  const [cmd] = commandsJson;
+  assert.equal(cmd.name, 'klok');
+  assert.deepEqual(cmd.options.map((o) => o.name), ['in', 'out', 'pause', 'unpause', 'status', 'history', 'month']);
+  assert.deepEqual(cmd.contexts, [0]);
+  const month = cmd.options.find((o) => o.name === 'month');
+  assert.deepEqual(month.options.map((o) => o.name), ['person', 'month', 'year', 'share']);
+  assert.equal(month.options[1].choices[11].name, 'December');
+  assert.deepEqual(cmd.options.find((o) => o.name === 'history').options.map((o) => o.name), ['person']);
+});
+
+test('parseAllowedUserIds', () => {
+  assert.deepEqual(parseAllowedUserIds(''), []);
+  assert.deepEqual(parseAllowedUserIds(undefined), []);
+  assert.deepEqual(parseAllowedUserIds(' 1, 2 ,,3 '), ['1', '2', '3']);
+});
+
+test('/klok in replies publicly with live embed and stores message id', async (t) => {
+  const ctx = setup(t);
+  const i = await ctx.run('in', { messageId: 'msg-1', channelId: 'chan-1' });
+  const r = replyOf(i);
+  assert.equal(r.withResponse, true);
+  assert.ok(!isEphemeral(r));
+  assert.equal(r.embeds[0].toJSON().title, '🟢 Working');
+  const s = ctx.store.getOpenSession('u1');
+  assert.equal(s.messageId, 'msg-1');
+  assert.equal(s.channelId, 'chan-1');
+  assert.equal(s.guildId, 'g1');
+});
+
+test('/klok in twice → ephemeral error', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(5 * MINUTE);
+  const r = replyOf(await ctx.run('in'));
+  assert.ok(isEphemeral(r));
+  assert.equal(r.content, MSG.alreadyIn(T0, TZ));
+  assert.match(r.content, /since 08:00/);
+});
+
+test('out/pause/unpause without session → notIn', async (t) => {
+  const ctx = setup(t);
+  for (const sub of ['out', 'pause', 'unpause', 'status']) {
+    const r = replyOf(await ctx.run(sub));
+    assert.ok(isEphemeral(r), sub);
+    assert.equal(r.content, MSG.notIn, sub);
+  }
+});
+
+test('pause while paused / unpause while working', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  assert.equal(replyOf(await ctx.run('unpause')).content, MSG.notPaused);
+  await ctx.run('pause');
+  assert.equal(replyOf(await ctx.run('pause')).content, MSG.alreadyPaused);
+});
+
+test('pause/unpause reply ephemerally and immediately update the live embed', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(2 * HOUR);
+  const p = replyOf(await ctx.run('pause'));
+  assert.ok(isEphemeral(p));
+  assert.equal(p.content, MSG.paused(T0 + 2 * HOUR, TZ));
+  assert.equal(ctx.client.edits.length, 1);
+  assert.equal(ctx.client.edits[0].messageId, 'm1');
+  assert.equal(ctx.client.edits[0].embed.title, '⏸️ On pause');
+
+  ctx.advance(15 * MINUTE);
+  const u = replyOf(await ctx.run('unpause'));
+  assert.match(u.content, /pause lasted 15 min/);
+  assert.equal(ctx.client.edits.at(-1).embed.title, '🟢 Working');
+  assert.match(JSON.stringify(ctx.client.edits.at(-1).embed.fields), /15 min \(1 pause\)/);
+});
+
+test('/klok status shows ephemeral live embed', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(45 * MINUTE);
+  const r = replyOf(await ctx.run('status'));
+  assert.ok(isEphemeral(r));
+  const e = r.embeds[0].toJSON();
+  assert.match(e.description, /## ⏱️ 45 min/);
+  assert.equal(r.components.length, 1);
+});
+
+test('/klok out while paused: closes pause, summary with image, final live state', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(4 * HOUR);
+  await ctx.run('pause');
+  ctx.advance(30 * MINUTE);
+  const i = await ctx.run('out');
+  assert.deepEqual(i.calls.map((c) => c[0]), ['reply']);
+  const edit = i.calls[0][1];
+  // public but silent: no push notification / sound for others, no pings
+  assert.equal(edit.flags, MessageFlags.SuppressNotifications);
+  assert.deepEqual(edit.allowedMentions, { parse: [] });
+  const e = edit.embeds[0].toJSON();
+  const f = Object.fromEntries(e.fields.map((x) => [x.name, x.value]));
+  assert.match(e.description, /Monday 14 December 2026/);
+  assert.equal(f['Time'], '08:00 – 12:30');
+  assert.equal(f['Worked'], '4 h');
+  assert.equal(f['Pause'], '30 min');
+  assert.equal(f['Pauses'], '1');
+  assert.equal(e.image.url, 'attachment://timeline.png');
+  assert.equal(edit.files.length, 1);
+  assert.equal(edit.files[0].name, 'timeline.png');
+
+  assert.equal(ctx.renders.length, 1);
+  assert.equal(ctx.renders[0].end, T0 + 4.5 * HOUR);
+  assert.equal(ctx.renders[0].timeZone, TZ);
+  assert.deepEqual(ctx.renders[0].segments, [
+    { kind: 'work', start: T0, end: T0 + 4 * HOUR },
+    { kind: 'pause', start: T0 + 4 * HOUR, end: T0 + 4.5 * HOUR },
+  ]);
+
+  // the live message disappears; the summary replaces it
+  assert.deepEqual(ctx.client.deletes, [{ channelId: 'c1', messageId: 'm1' }]);
+  assert.equal(ctx.store.getSession(1).messageId, null);
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+});
+
+test('/klok out still sends summary when rendering throws', async (t) => {
+  const ctx = setup(t, { renderTimeline: async () => { throw new Error('boom'); } });
+  await ctx.run('in');
+  ctx.advance(HOUR);
+  const i = await ctx.run('out');
+  const edit = replyOf(i);
+  assert.equal(edit.files.length, 0);
+  assert.equal(edit.embeds[0].toJSON().image, undefined);
+  assert.ok(ctx.logger.logs.error.some((l) => l.includes('Timeline rendering failed')));
+});
+
+test('ALLOWED_USER_IDS gate', async (t) => {
+  const ctx = setup(t, { allowedUserIds: ['boss'] });
+  const r = replyOf(await ctx.run('in', { userId: 'stranger' }));
+  assert.ok(isEphemeral(r));
+  assert.equal(r.content, MSG.notAllowed);
+  assert.equal(ctx.store.getOpenSession('stranger'), null);
+  const ok = replyOf(await ctx.run('in', { userId: 'boss' }));
+  assert.ok(!isEphemeral(ok));
+});
+
+test('DM usage is refused', async (t) => {
+  const ctx = setup(t);
+  const r = replyOf(await ctx.run('in', { guildId: null }));
+  assert.equal(r.content, MSG.guildOnly);
+});
+
+test('handler errors → ephemeral "Something went wrong", never throws', async (t) => {
+  const ctx = setup(t);
+  ctx.store.close(); // every DB call now throws
+  const i = await ctx.run('status');
+  const r = replyOf(i);
+  assert.ok(isEphemeral(r));
+  assert.equal(r.content, MSG.error);
+});
+
+test('failed summary reply → error message, session still closed', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  let first = true;
+  const i = fakeInteraction({ sub: 'out', replyImpl: async () => { if (first) { first = false; throw new Error('network'); } } });
+  await ctx.handle(i);
+  await ctx.live.idle();
+  assert.deepEqual(i.calls.map((c) => c[0]), ['reply']);
+  assert.equal(i.calls[0][1].content, MSG.error);
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+});
+
+test('failed reply on /clock in rolls back the session', async (t) => {
+  const ctx = setup(t);
+  let first = true;
+  const i = fakeInteraction({
+    sub: 'in',
+    replyImpl: async () => { if (first) { first = false; throw new Error('Unknown interaction'); } },
+  });
+  await ctx.handle(i);
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+  assert.equal(replyOf(i).content, MSG.error);
+});
+
+test('history: last 7 days with totals', async (t) => {
+  const ctx = setup(t);
+  // yesterday 8 h shift
+  ctx.advance(-24 * HOUR);
+  await ctx.run('in');
+  ctx.advance(8 * HOUR);
+  await ctx.run('out');
+  // today: 2 shifts of 1 h
+  ctx.advance(16 * HOUR);
+  await ctx.run('in'); ctx.advance(HOUR); await ctx.run('out');
+  await ctx.run('in'); ctx.advance(HOUR); await ctx.run('out');
+  const r = replyOf(await ctx.run('history'));
+  assert.ok(isEphemeral(r));
+  const e = r.embeds[0].toJSON();
+  assert.match(e.description, /Sun 13 Dec\s*` \*\*8 h\*\* · 1 shift/);
+  assert.match(e.description, /Mon 14 Dec\s*` \*\*2 h\*\* · 2 shifts/);
+  assert.equal(e.fields[0].value, '**10 h** · 3 shifts');
+});
+
+test('ignores other commands / non-chat interactions', async (t) => {
+  const ctx = setup(t);
+  const i = fakeInteraction({ sub: 'in' });
+  i.commandName = 'other';
+  await ctx.handle(i);
+  assert.equal(i.calls.length, 0);
+  await ctx.handle({ isChatInputCommand: () => false });
+});
+
+// ---- buttons -------------------------------------------------------------
+const click = (ctx, customId, { userId = 'u1', messageId = 'm1' } = {}) =>
+  ctx.run(undefined, { userId, button: { customId, messageId }, client: ctx.client });
+
+test('button: pause/unpause updates the live message in place', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(HOUR);
+  const p = await click(ctx, 'klok:pause:1');
+  const [kind, payload] = p.calls[0];
+  assert.equal(kind, 'update');
+  assert.equal(payload.embeds[0].toJSON().title, '⏸️ On pause');
+  assert.equal(payload.components[0].toJSON().components[0].custom_id, 'klok:unpause:1');
+  assert.equal(ctx.store.getSession(1).status, 'paused');
+  ctx.advance(10 * MINUTE);
+  const u = await click(ctx, 'klok:unpause:1');
+  assert.equal(u.calls[0][1].embeds[0].toJSON().title, '🟢 Working');
+  assert.equal(ctx.store.getSession(1).status, 'active');
+});
+
+test('button: clock out asks for confirmation, cancel keeps working', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(2 * HOUR);
+  const o = await click(ctx, 'klok:out:1');
+  const r = replyOf(o);
+  assert.ok(isEphemeral(r));
+  assert.match(r.content, /Are you sure/);
+  assert.match(r.content, /2 h/);
+  const ids = r.components[0].toJSON().components.map((c) => c.custom_id);
+  assert.deepEqual(ids, ['klok:outconfirm:1', 'klok:outcancel:1']);
+  assert.equal(ctx.store.getSession(1).status, 'active'); // nothing ended yet
+  const c = await click(ctx, 'klok:outcancel:1', { messageId: 'eph' });
+  assert.deepEqual(c.calls[0], ['update', { content: MSG.outCancelled, components: [] }]);
+  assert.equal(ctx.store.getSession(1).status, 'active');
+});
+
+test('button: confirm clock out → public summary in channel, live message deleted', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(3 * HOUR);
+  const i = await click(ctx, 'klok:outconfirm:1', { messageId: 'eph' });
+  assert.deepEqual(i.calls[0], ['update', { content: MSG.outDone, components: [] }]);
+  assert.equal(ctx.client.sent.length, 1);
+  const summary = ctx.client.sent[0].payload;
+  assert.equal(summary.embeds[0].toJSON().title, '📋 Shift summary');
+  assert.equal(summary.files[0].name, 'timeline.png');
+  assert.deepEqual(ctx.client.deletes, [{ channelId: 'c1', messageId: 'm1' }]);
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+  // a second confirm (double click) does nothing harmful
+  const again = await click(ctx, 'klok:outconfirm:1', { messageId: 'eph' });
+  assert.deepEqual(again.calls[0], ['update', { content: MSG.sessionOver, components: [] }]);
+  assert.equal(ctx.client.sent.length, 1);
+});
+
+test('button: someone else cannot press my buttons', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  const i = await click(ctx, 'klok:pause:1', { userId: 'intruder' });
+  const r = replyOf(i);
+  assert.ok(isEphemeral(r));
+  assert.equal(r.content, MSG.notYours);
+  assert.equal(ctx.store.getSession(1).status, 'active');
+});
+
+test('button from an old, finished shift is refused', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  await ctx.run('out');
+  await ctx.run('in', { messageId: 'm2' }); // new shift #2
+  const r = replyOf(await click(ctx, 'klok:pause:1'));
+  assert.equal(r.content, MSG.sessionOver);
+  assert.equal(ctx.store.getSession(2).status, 'active');
+});
+
+test('button: allowlist applies to buttons too', async (t) => {
+  const ctx = setup(t, { allowedUserIds: ['u1'] });
+  await ctx.run('in');
+  const r = replyOf(await click(ctx, 'klok:pause:1', { userId: 'u2' }));
+  assert.equal(r.content, MSG.notAllowed);
+});
+
+// ---- month ---------------------------------------------------------------
+test('/klok month: totals for the current month, ephemeral by default, shareable', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  ctx.advance(8 * HOUR);
+  await ctx.run('out');
+  ctx.advance(DAY_MS);
+  await ctx.run('in', { messageId: 'm2' });
+  ctx.advance(6 * HOUR + 30 * MINUTE);
+  await ctx.run('out');
+  const r = replyOf(await ctx.run('month'));
+  assert.ok(isEphemeral(r));
+  const e = r.embeds[0].toJSON();
+  assert.equal(e.title, '🗓️ December 2026');
+  assert.match(e.description, /## ⏱️ 14 h 30 min/);
+  const f = Object.fromEntries(e.fields.map((x) => [x.name, x.value]));
+  assert.equal(f['Days worked'], '2');
+  assert.equal(f['Shifts'], '2');
+  assert.equal(f['Average per day'], '7 h 15 min');
+  const shared = replyOf(await ctx.run('month', { options: { share: true } }));
+  assert.equal(shared.flags, MessageFlags.SuppressNotifications);
+  const nov = replyOf(await ctx.run('month', { options: { month: 11, year: 2026 } })).embeds[0].toJSON();
+  assert.equal(nov.title, '🗓️ November 2026');
+  assert.match(nov.description, /## ⏱️ 0 min/);
+});
+
+// ---- channel lock, silence, viewing others ---------------------------------
+test('/klok in is public but silent', async (t) => {
+  const ctx = setup(t);
+  const r = replyOf(await ctx.run('in'));
+  assert.equal(r.flags, MessageFlags.SuppressNotifications);
+  assert.deepEqual(r.allowedMentions, { parse: [] });
+});
+
+test('button clock-out summary is sent silently', async (t) => {
+  const ctx = setup(t);
+  await ctx.run('in');
+  await click(ctx, 'klok:outconfirm:1', { messageId: 'eph' });
+  assert.equal(ctx.client.sent[0].payload.flags, MessageFlags.SuppressNotifications);
+});
+
+test('Klok only works in allowed channels (commands and buttons)', async (t) => {
+  const ctx = setup(t, { allowedChannelIds: ['tt'] });
+  const r = replyOf(await ctx.run('in', { channelId: 'general' }));
+  assert.ok(isEphemeral(r));
+  assert.equal(r.content, MSG.wrongChannel(['tt']));
+  assert.equal(ctx.store.getOpenSession('u1'), null);
+  await ctx.run('in', { channelId: 'tt' });
+  assert.ok(ctx.store.getOpenSession('u1'));
+});
+
+test('others can view my month/history but cannot track', async (t) => {
+  const ctx = setup(t, { allowedUserIds: ['milos'] });
+  await ctx.run('in', { userId: 'milos' });
+  ctx.advance(5 * HOUR);
+  await ctx.run('out', { userId: 'milos' });
+  const view = { userId: 'andrej', options: { person: { id: 'milos' } } };
+  const m = replyOf(await ctx.run('month', view));
+  assert.ok(isEphemeral(m));
+  const e = m.embeds[0].toJSON();
+  assert.match(e.description, /<@milos>/);
+  assert.match(e.description, /## ⏱️ 5 h/);
+  const h = replyOf(await ctx.run('history', view)).embeds[0].toJSON();
+  assert.match(h.description, /<@milos>/);
+  assert.equal(h.fields[0].value, '**5 h** · 1 shift');
+  const denied = replyOf(await ctx.run('in', { userId: 'andrej' }));
+  assert.equal(denied.content, MSG.notAllowed);
+});

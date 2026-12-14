@@ -1,0 +1,19 @@
+{
+  "name": "klok",
+  "version": "1.0.0",
+  "description": "Klok – a Discord bot that tracks your working time",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "deploy-commands": "node --env-file-if-exists=.env src/deploy-commands.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "discord.js": "^14.28.1"
+  }
+}

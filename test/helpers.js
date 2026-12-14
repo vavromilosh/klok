@@ -1,0 +1,116 @@
+// Test helpers (not a test file itself: no .test.js suffix).
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { openStore } from '../src/store.js';
+
+export function tempStore() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'klok-test-'));
+  const dataDir = path.join(dir, 'nested', 'data'); // must be created by openStore
+  const store = openStore({ dataDir });
+  return {
+    store,
+    dataDir,
+    reopen() {
+      store.close();
+      return openStore({ dataDir });
+    },
+    cleanup() {
+      try { store.close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+export const silentLogger = () => {
+  const logs = { log: [], warn: [], error: [] };
+  return {
+    logs,
+    log: (...a) => logs.log.push(a.join(' ')),
+    warn: (...a) => logs.warn.push(a.join(' ')),
+    error: (...a) => logs.error.push(a.join(' ')),
+  };
+};
+
+/** Fake Discord client whose channels can edit messages; behaviour per channel is configurable. */
+export function fakeClient({ editImpl } = {}) {
+  const edits = [];
+  const deletes = [];
+  const sent = [];
+  return {
+    edits,
+    deletes,
+    sent,
+    channels: {
+      async fetch(channelId) {
+        return {
+          id: channelId,
+          messages: {
+            async edit(messageId, payload) {
+              if (editImpl) await editImpl(channelId, messageId, payload);
+              edits.push({ channelId, messageId, embed: payload.embeds[0].toJSON(), components: (payload.components ?? []).map((c) => c.toJSON()) });
+              return { id: messageId };
+            },
+            async delete(messageId) {
+              if (editImpl) await editImpl(channelId, messageId, null);
+              deletes.push({ channelId, messageId });
+            },
+          },
+          async send(payload) {
+            sent.push({ channelId, payload });
+            return { id: 'sent-' + sent.length };
+          },
+        };
+      },
+    },
+  };
+}
+
+/** Fake ChatInputCommandInteraction capturing replies. */
+export function fakeInteraction({ sub, userId = 'u1', guildId = 'g1', channelId = 'c1', messageId = 'm1', replyImpl, options = {}, button, client } = {}) {
+  const calls = [];
+  const i = {
+    calls,
+    commandName: 'klok',
+    user: { id: userId },
+    guildId,
+    channelId,
+    replied: false,
+    deferred: false,
+    isChatInputCommand: () => !button,
+    isButton: () => Boolean(button),
+    customId: button?.customId,
+    message: button ? { id: button.messageId } : undefined,
+    client,
+    channel: null,
+    inGuild: () => guildId !== null,
+    options: {
+      getSubcommand: () => sub,
+      getInteger: (n) => options[n] ?? null,
+      getBoolean: (n) => options[n] ?? null,
+      getUser: (n) => options[n] ?? null,
+    },
+    async update(opts) {
+      i.replied = true;
+      calls.push(['update', opts]);
+    },
+    async reply(opts) {
+      if (replyImpl) await replyImpl(opts);
+      i.replied = true;
+      calls.push(['reply', opts]);
+      if (opts.withResponse) return { resource: { message: { id: messageId, channelId } } };
+      return undefined;
+    },
+    async deferReply(opts) {
+      i.deferred = true;
+      calls.push(['deferReply', opts]);
+    },
+    async editReply(opts) {
+      calls.push(['editReply', opts]);
+    },
+    async followUp(opts) {
+      calls.push(['followUp', opts]);
+    },
+  };
+  return i;
+}
